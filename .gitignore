@@ -1,0 +1,18 @@
+# Python
+__pycache__/
+*.py[cod]
+venv/
+.env
+*.log
+
+# Storage (keep folder, ignore files)
+storage/uploads/*
+!storage/uploads/.gitkeep
+
+# OS
+.DS_Store
+Thumbs.db
+
+# Uncomment if you DON'T want to push large ML files to git
+# ml_artifacts/*.keras
+# ml_artifacts/*.joblib

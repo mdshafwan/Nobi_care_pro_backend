@@ -1,0 +1,111 @@
+from contextlib import asynccontextmanager
+from fastapi import FastAPI, WebSocket, WebSocketDisconnect
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.staticfiles import StaticFiles
+import os
+
+
+from app.core.config import settings
+from app.core.database import init_db
+from app.core.websocket import ws_manager
+from app.routers import (
+    auth_router,
+    queue_router,
+    clinical_router,
+    ops_router,
+    ai_router,
+)
+from app.routers.patients import router as patients_router  # NEW
+
+
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    # Startup: Initialize DB schema & pgvector extension
+    print(f"🚀 Initializing {settings.PROJECT_NAME} Database...")
+    await init_db()
+    print("✅ Database tables and extensions verified.")
+    yield
+    # Shutdown logic (if any)
+    print("🛑 Shutting down backend gracefully...")
+
+
+app = FastAPI(
+    title=settings.PROJECT_NAME,
+    description="Enterprise Hospital Information System with Clinical AI CDSS & Real-time Live OPD Queue",
+    version="1.0.0",
+    lifespan=lifespan,
+)
+
+
+# ==========================================
+# CORS Configuration (Allows React Vite client)
+# ==========================================
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=[
+        "http://localhost:5173",
+        "http://127.0.0.1:5173",
+        "http://localhost:3000",
+        "http://127.0.0.1:3000",
+    ],
+    allow_credentials=True,
+    allow_methods=["*"],
+    allow_headers=["*"],
+    expose_headers=["*"],
+)
+
+
+# Mount local uploads directory for static file access
+if hasattr(settings, "UPLOAD_DIR") and os.path.exists(settings.UPLOAD_DIR):
+    app.mount("/storage/uploads", StaticFiles(directory=settings.UPLOAD_DIR), name="uploads")
+
+
+# ==========================================
+# Register API Routers
+# ==========================================
+app.include_router(auth_router)
+app.include_router(queue_router)
+app.include_router(clinical_router)
+app.include_router(ops_router)
+app.include_router(ai_router)
+app.include_router(patients_router)  # NEW
+
+
+# ==========================================
+# WebSocket Hubs for Live Frontend Sync
+# ==========================================
+@app.websocket("/ws/queue")
+async def websocket_queue_endpoint(websocket: WebSocket):
+    """Real-time live OPD queue updates for /patient-token and /receptionist-requests"""
+    await ws_manager.connect(websocket, channel="queue")
+    try:
+        while True:
+            # Keep connection alive & handle incoming pings
+            await websocket.receive_text()
+    except WebSocketDisconnect:
+        ws_manager.disconnect(websocket, channel="queue")
+
+
+@app.websocket("/ws/triage")
+async def websocket_triage_endpoint(websocket: WebSocket):
+    """High-acuity emergency alerts (ESI-1 / ESI-2) for doctor dashboards"""
+    await ws_manager.connect(websocket, channel="triage")
+    try:
+        while True:
+            await websocket.receive_text()
+    except WebSocketDisconnect:
+        ws_manager.disconnect(websocket, channel="triage")
+
+
+# ==========================================
+# Health Check / Root
+# ==========================================
+@app.get("/")
+def home():
+    return {
+        "status": "online",
+        "system": settings.PROJECT_NAME,
+        "docsUrl": "/docs",
+        "websocketQueue": "/ws/queue",
+        "websocketTriage": "/ws/triage",
+    }

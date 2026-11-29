@@ -5,6 +5,7 @@ from pydantic.alias_generators import to_camel
 
 
 
+
 class CamelModel(BaseModel):
     """
     Base Pydantic Model that automatically maps snake_case (Python)
@@ -18,10 +19,12 @@ class CamelModel(BaseModel):
 
 
 
+
 # 1. AUTHENTICATION & USER SCHEMAS
 class LoginRequest(CamelModel):
     username: str
     password: str
+
 
 
 
@@ -40,6 +43,7 @@ class UserResponse(CamelModel):
 
 
 
+
 class TokenResponse(CamelModel):
     access_token: str
     token_type: str = "bearer"
@@ -51,12 +55,15 @@ class TokenResponse(CamelModel):
 
 
 
+
 # 2. SYMPTOM CHECKER & ML SCHEMAS
+
 
 
 class LegacyPredictionRequest(BaseModel):
     """Compatible with your original test script: {"symptoms": ["vomiting", "acidity"]}"""
     symptoms: List[str]
+
 
 
 
@@ -66,10 +73,12 @@ class LegacyPredictionResponse(BaseModel):
 
 
 
+
 class DifferentialItem(CamelModel):
     disease: str
     confidence: float
     concordance_percent: float
+
 
 
 
@@ -87,18 +96,21 @@ class DifferentialPredictionResponse(CamelModel):
 
 
 
+
 # 3. RECEPTIONIST REQUESTS & OPD QUEUE SCHEMAS
 
 
+
 class TokenRequestCreate(CamelModel):
-    mrn: str
-    patient_name: str
-    phone: Optional[str] = "+1 (555) 234-5678"
+    # CHANGED: mrn, patient_name and phone are no longer accepted from the body.
+    # The server takes them from the logged-in patient's profile (queue.py).
+    # Any identity fields sent by the client are ignored.
     symptoms: str
     raw_symptoms: List[str] = []
     preferred_doctor: str = "Auto-Assign Available Duty Physician"
-    urgency: str = "Routine"
+    urgency: str = "NORMAL"
     notes: Optional[str] = None
+
 
 
 
@@ -108,6 +120,7 @@ class TokenRequestApprove(CamelModel):
     chamber: str = "Room 302"
     fee: float = 50.0
     priority: Optional[str] = "Routine"
+
 
 
 
@@ -128,6 +141,7 @@ class TokenRequestOut(CamelModel):
 
 
 
+
 class OpdQueueOut(CamelModel):
     id: str
     token_number: str
@@ -144,8 +158,10 @@ class OpdQueueOut(CamelModel):
 
 
 
+
 class QueueStatusUpdate(CamelModel):
     status: str  # WAITING, IN_CONSULTATION, COMPLETED, CANCELLED
+
 
 
 
@@ -153,10 +169,12 @@ class QueueStatusUpdate(CamelModel):
 # 4. CLINICAL ENCOUNTERS & RX SCHEMAS
 
 
+
 class PrescriptionItem(CamelModel):
     medication: str
     dosage: str
     duration: str
+
 
 
 
@@ -175,6 +193,7 @@ class EncounterCreate(CamelModel):
 
 
 
+
 class EncounterOut(CamelModel):
     id: int
     mrn: str
@@ -190,6 +209,7 @@ class EncounterOut(CamelModel):
 
 
 
+
 # 5. PATIENT INTAKE (RECEPTION PROVISIONING)
 class PatientIntakeCreate(CamelModel):
     # Required
@@ -198,12 +218,14 @@ class PatientIntakeCreate(CamelModel):
     dob: str  # YYYY-MM-DD. patients.dob is stored as text.
     gender: str
 
+
     # Optional demographics
     email: Optional[str] = None
     address: Optional[str] = None
     blood_group: str = "O+"
     allergies: List[str] = []
     emergency_contact: Optional[str] = None
+
 
     # Visit details (sent by the receptionist form)
     chief_complaint: Optional[str] = None
@@ -214,6 +236,7 @@ class PatientIntakeCreate(CamelModel):
     is_emergency: bool = False
     priority: str = "Routine"
     payment_method: Optional[str] = None
+
 
     @field_validator("dob")
     @classmethod
@@ -229,6 +252,7 @@ class PatientIntakeCreate(CamelModel):
 
 
 
+
 class PatientIntakeResponse(CamelModel):
     mrn: str
     full_name: str
@@ -241,6 +265,7 @@ class PatientIntakeResponse(CamelModel):
 
 
 
+
 # 6. LAB REPORTS & OCR EXTRACTION SCHEMAS
 class BiomarkerItem(CamelModel):
     analyte: str
@@ -248,6 +273,7 @@ class BiomarkerItem(CamelModel):
     unit: str
     ref_range: str
     status: str  # NORMAL, LOW, HIGH, CRITICAL_LOW, CRITICAL_HIGH
+
 
 
 
@@ -264,6 +290,7 @@ class LabReportOut(CamelModel):
 
 
 
+
 # 7. HOSPITAL OPERATIONS & BED MANAGEMENT
 class HospitalBedOut(CamelModel):
     id: str
@@ -277,10 +304,12 @@ class HospitalBedOut(CamelModel):
 
 
 
+
 class BedAssignRequest(CamelModel):
     bed_id: str
     patient_mrn: str
     patient_name: str
+
 
 
 
@@ -296,11 +325,13 @@ class FinancialLedgerOut(CamelModel):
 
 
 
+
 # 8. AGENTIC AI COPILOT SCHEMAS
 class AgentChatRequest(CamelModel):
     message: str
     patient_mrn: Optional[str] = None
     session_id: Optional[str] = "default"
+
 
 
 

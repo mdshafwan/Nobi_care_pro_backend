@@ -1,13 +1,14 @@
 import logging
 from typing import List, Optional
-from fastapi import APIRouter, Depends, HTTPException, status
+
+from fastapi import APIRouter, Depends, HTTPException
+from sqlalchemy import select, func
 from sqlalchemy.ext.asyncio import AsyncSession
-from sqlalchemy import select, func, or_
 
 from app.core.database import get_db
 from app.core.security import get_current_user, require_roles
 from app.core.websocket import ws_manager
-from app.models.domain import User, TokenRequest, OpdQueue, FinancialLedger
+from app.models.domain import User, PatientProfile, TokenRequest, OpdQueue, FinancialLedger
 from app.schemas.api_schemas import (
     TokenRequestCreate,
     TokenRequestApprove,
@@ -24,17 +25,83 @@ from app.utils.helpers import (
     get_current_date_str,
 )
 
+
 logger = logging.getLogger("nobi_care.queue")
 router = APIRouter(prefix="/api/queue", tags=["OPD Live Queue & Token Requests"])
 
 
-@router.get("/requests", response_model=List[TokenRequestOut])
+DESK_ROLES = ["receptionist", "admin", "super_admin"]
+STATUS_UPDATE_ROLES = ["receptionist", "doctor", "admin", "super_admin"]
+ALLOWED_QUEUE_STATUSES = {
+    "WAITING",
+    "IN_CONSULTATION",
+    "COMPLETED",
+    "CANCELLED",
+    "DISPATCHED_TO_ER",
+    "EMERGENCY",
+}
+ACTIVE_QUEUE_STATUSES = [
+    "WAITING",
+    "IN_CONSULTATION",
+    "IN CONSULTATION",
+    "DISPATCHED TO ER",
+    "DISPATCHED_TO_ER",
+    "EMERGENCY",
+]
+CLOSED_QUEUE_STATUSES = ["COMPLETED", "CANCELLED"]
+
+
+async def get_own_patient_profile(db: AsyncSession, user: User) -> PatientProfile:
+    """Return the PatientProfile linked to the logged-in patient account."""
+    result = await db.execute(
+        select(PatientProfile).where(PatientProfile.user_id == user.id)
+    )
+    profile = result.scalar_one_or_none()
+    if profile is None:
+        raise HTTPException(
+            status_code=404,
+            detail="No patient profile is linked to this account.",
+        )
+    return profile
+
+
+async def find_pending_request(db: AsyncSession, mrn: str) -> Optional[TokenRequest]:
+    """The patient's newest request still waiting for the receptionist."""
+    result = await db.execute(
+        select(TokenRequest)
+        .where(
+            func.upper(TokenRequest.mrn) == (mrn or "").upper(),
+            func.upper(TokenRequest.status) == "PENDING",
+        )
+        .order_by(TokenRequest.created_at.desc())
+    )
+    return result.scalars().first()
+
+
+async def find_active_token(db: AsyncSession, mrn: str) -> Optional[OpdQueue]:
+    """The patient's newest token that is not COMPLETED or CANCELLED."""
+    result = await db.execute(
+        select(OpdQueue)
+        .where(
+            func.upper(OpdQueue.mrn) == (mrn or "").upper(),
+            ~func.upper(OpdQueue.status).in_(CLOSED_QUEUE_STATUSES),
+        )
+        .order_by(OpdQueue.created_at.desc())
+    )
+    return result.scalars().first()
+
+
+
+@router.get(
+    "/requests",
+    response_model=List[TokenRequestOut],
+    dependencies=[Depends(require_roles(DESK_ROLES))],
+)
 async def list_token_requests(
     status_filter: Optional[str] = None,
     db: AsyncSession = Depends(get_db),
-    current_user: User = Depends(get_current_user),
 ):
-    """Fetch token booking requests (e.g. for /receptionist-requests)"""
+    """Desk view: all token booking requests (receptionist, admin, super_admin only)."""
     query = select(TokenRequest).order_by(TokenRequest.created_at.desc())
     if status_filter:
         query = query.where(func.upper(TokenRequest.status) == status_filter.upper())
@@ -42,17 +109,66 @@ async def list_token_requests(
     return result.scalars().all()
 
 
-@router.post("/requests", response_model=TokenRequestOut)
+
+@router.get(
+    "/requests/mine",
+    response_model=List[TokenRequestOut],
+    dependencies=[Depends(require_roles(["patient"]))],
+)
+async def list_my_token_requests(
+    db: AsyncSession = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    """Patient view: only this patient's own booking requests."""
+    profile = await get_own_patient_profile(db, current_user)
+    result = await db.execute(
+        select(TokenRequest)
+        .where(TokenRequest.mrn == profile.mrn)
+        .order_by(TokenRequest.created_at.desc())
+    )
+    return result.scalars().all()
+
+
+
+@router.post(
+    "/requests",
+    response_model=TokenRequestOut,
+    dependencies=[Depends(require_roles(["patient"]))],
+)
 async def create_token_request(
     data: TokenRequestCreate,
     db: AsyncSession = Depends(get_db),
+    current_user: User = Depends(get_current_user),
 ):
-    """Patient publishes consultation booking request from self-service portal or symptom checker"""
+    """
+    Patient books a consultation request.
+    Identity (MRN, name, phone) comes from the logged-in patient's profile.
+    Any identity fields sent in the body are ignored.
+    Blocked while the patient has a pending request or an active token.
+    """
+    profile = await get_own_patient_profile(db, current_user)
+
+    pending = await find_pending_request(db, profile.mrn)
+    if pending:
+        raise HTTPException(
+            status_code=409,
+            detail="You already have a consultation request waiting for the receptionist. "
+                   "Please wait for it to be reviewed.",
+        )
+
+    active = await find_active_token(db, profile.mrn)
+    if active:
+        raise HTTPException(
+            status_code=409,
+            detail=f"You already have an active token ({active.token_number}). "
+                   "Please wait for your current visit to finish before booking another.",
+        )
+
     new_req = TokenRequest(
         id=generate_request_id(),
-        mrn=data.mrn,
-        patient_name=data.patient_name,
-        phone=data.phone or "+1 (555) 234-5678",
+        mrn=profile.mrn,
+        patient_name=profile.full_name or current_user.full_name,
+        phone=profile.phone or current_user.phone or "",
         symptoms=data.symptoms,
         raw_symptoms=data.raw_symptoms,
         preferred_doctor=data.preferred_doctor,
@@ -85,10 +201,11 @@ async def create_token_request(
     return new_req
 
 
+
 @router.post(
     "/requests/{request_id}/approve",
     response_model=OpdQueueOut,
-    dependencies=[Depends(require_roles(["receptionist", "admin", "super_admin"]))],
+    dependencies=[Depends(require_roles(DESK_ROLES))],
 )
 async def approve_and_issue_token(
     request_id: str,
@@ -96,17 +213,31 @@ async def approve_and_issue_token(
     db: AsyncSession = Depends(get_db),
     current_user: User = Depends(get_current_user),
 ):
-    """Receptionist approves pending request and moves patient to live OPD Queue"""
+    """Receptionist approves a pending request and moves the patient into the live OPD queue."""
     req_res = await db.execute(select(TokenRequest).where(TokenRequest.id == request_id))
     token_req = req_res.scalar_one_or_none()
 
     if not token_req:
         raise HTTPException(status_code=404, detail="Token request not found")
 
+    if (token_req.status or "").upper() != "PENDING":
+        raise HTTPException(
+            status_code=409,
+            detail=f"Request {request_id} is already {token_req.status}.",
+        )
+
+    active = await find_active_token(db, token_req.mrn)
+    if active:
+        raise HTTPException(
+            status_code=409,
+            detail=f"This patient already has an active token ({active.token_number}). "
+                   "Complete that visit before issuing a new token.",
+        )
+
     token_req.status = "APPROVED"
     token_req.doctor_assigned = approval.doctor_assigned
 
-    # Determine sequence number for today's token
+    # Sequence number for the new token
     count_res = await db.execute(select(func.count(OpdQueue.id)))
     total_tokens = count_res.scalar() or 0
     token_str = generate_token_number(total_tokens + 1)
@@ -128,7 +259,7 @@ async def approve_and_issue_token(
     )
     db.add(new_queue_entry)
 
-    # Financial Ledger Entry
+    # Financial ledger entry
     ledger_entry = FinancialLedger(
         id=generate_tx_id(),
         mrn=token_req.mrn,
@@ -143,7 +274,6 @@ async def approve_and_issue_token(
     await db.commit()
     await db.refresh(new_queue_entry)
 
-    # Broadcast Live Token Issued via WebSockets
     try:
         await ws_manager.broadcast(
             "queue",
@@ -164,21 +294,28 @@ async def approve_and_issue_token(
     return new_queue_entry
 
 
+
 @router.post(
     "/requests/{request_id}/reject",
-    dependencies=[Depends(require_roles(["receptionist", "admin", "super_admin"]))],
+    dependencies=[Depends(require_roles(DESK_ROLES))],
 )
 async def reject_token_request(
     request_id: str,
     db: AsyncSession = Depends(get_db),
     current_user: User = Depends(get_current_user),
 ):
-    """Receptionist rejects a booking request"""
+    """Receptionist declines a pending booking request."""
     req_res = await db.execute(select(TokenRequest).where(TokenRequest.id == request_id))
     token_req = req_res.scalar_one_or_none()
 
     if not token_req:
         raise HTTPException(status_code=404, detail="Token request not found")
+
+    if (token_req.status or "").upper() != "PENDING":
+        raise HTTPException(
+            status_code=409,
+            detail=f"Request {request_id} is already {token_req.status}.",
+        )
 
     token_req.status = "REJECTED"
     await db.commit()
@@ -195,27 +332,30 @@ async def reject_token_request(
     return {"status": "success", "message": f"Request {request_id} rejected."}
 
 
+
 @router.get("/active", response_model=List[OpdQueueOut])
 async def get_active_opd_queue(
     db: AsyncSession = Depends(get_db),
     current_user: User = Depends(get_current_user),
 ):
-    """Fetch active live OPD Queue (Case-insensitive matching for WAITING, IN_CONSULTATION, ER)"""
-    result = await db.execute(
+    """
+    Live OPD queue (WAITING, IN_CONSULTATION, ER statuses).
+    Staff see every active token.
+    Patients see only their own token, so other patients' details never leave the server.
+    """
+    query = (
         select(OpdQueue)
-        .where(
-            func.upper(OpdQueue.status).in_([
-                "WAITING",
-                "IN_CONSULTATION",
-                "IN CONSULTATION",
-                "DISPATCHED TO ER",
-                "DISPATCHED_TO_ER",
-                "EMERGENCY",
-            ])
-        )
+        .where(func.upper(OpdQueue.status).in_(ACTIVE_QUEUE_STATUSES))
         .order_by(OpdQueue.created_at.asc())
     )
+
+    if current_user.role == "patient":
+        profile = await get_own_patient_profile(db, current_user)
+        query = query.where(func.upper(OpdQueue.mrn) == (profile.mrn or "").upper())
+
+    result = await db.execute(query)
     return result.scalars().all()
+
 
 
 @router.get("/patient/{mrn}", response_model=Optional[OpdQueueOut])
@@ -224,8 +364,14 @@ async def get_patient_live_token(
     db: AsyncSession = Depends(get_db),
     current_user: User = Depends(get_current_user),
 ):
-    """Fetches the latest OPD token for a patient (case-insensitive MRN)"""
+    """Latest OPD token for an MRN. Patients may only read their own."""
     clean_mrn = mrn.strip().upper()
+
+    if current_user.role == "patient":
+        profile = await get_own_patient_profile(db, current_user)
+        if (profile.mrn or "").upper() != clean_mrn:
+            raise HTTPException(status_code=403, detail="You can only view your own token.")
+
     result = await db.execute(
         select(OpdQueue)
         .where(func.upper(OpdQueue.mrn) == clean_mrn)
@@ -234,7 +380,12 @@ async def get_patient_live_token(
     return result.scalars().first()
 
 
-@router.patch("/{queue_id}/status", response_model=OpdQueueOut)
+
+@router.patch(
+    "/{queue_id}/status",
+    response_model=OpdQueueOut,
+    dependencies=[Depends(require_roles(STATUS_UPDATE_ROLES))],
+)
 async def update_token_status(
     queue_id: str,
     status_update: QueueStatusUpdate,
@@ -242,30 +393,47 @@ async def update_token_status(
     current_user: User = Depends(get_current_user),
 ):
     """
-    Updates OPD Token status.
-    Accepts lookup by Queue ID (e.g. Q-1001), Token Number (e.g. OPD-101), or MRN.
+    Update an OPD token's status.
+    Lookup order: queue ID, then token number, then MRN (latest non-finished row).
     """
-    clean_id = queue_id.strip()
-    result = await db.execute(
-        select(OpdQueue).where(
-            or_(
-                OpdQueue.id == clean_id,
-                func.upper(OpdQueue.token_number) == clean_id.upper(),
-                func.upper(OpdQueue.mrn) == clean_id.upper(),
-            )
-        )
-    )
-    entry = result.scalar_one_or_none()
+    clean = queue_id.strip()
+    entry: Optional[OpdQueue] = None
 
-    if not entry:
+    # 1) Queue ID
+    by_id = await db.execute(select(OpdQueue).where(OpdQueue.id == clean))
+    entry = by_id.scalar_one_or_none()
+
+    # 2) Token number
+    if entry is None:
+        by_token = await db.execute(
+            select(OpdQueue).where(func.upper(OpdQueue.token_number) == clean.upper())
+        )
+        entry = by_token.scalars().first()
+
+    # 3) MRN: prefer the row that is still active, otherwise the newest row
+    if entry is None:
+        by_mrn = await db.execute(
+            select(OpdQueue)
+            .where(func.upper(OpdQueue.mrn) == clean.upper())
+            .order_by(OpdQueue.created_at.desc())
+        )
+        rows = by_mrn.scalars().all()
+        if rows:
+            entry = next(
+                (r for r in rows if (r.status or "").upper() not in CLOSED_QUEUE_STATUSES),
+                rows[0],
+            )
+
+    if entry is None:
         raise HTTPException(status_code=404, detail=f"Queue token '{queue_id}' not found")
 
-    # Normalize status to uppercase canonical form
-    norm_status = status_update.status.strip().upper().replace(" ", "_")
-    if norm_status in ["WAITING", "IN_CONSULTATION", "COMPLETED", "CANCELLED"]:
-        entry.status = norm_status
-    else:
-        entry.status = status_update.status.upper()
+    new_status = status_update.status.strip().upper().replace(" ", "_")
+    if new_status not in ALLOWED_QUEUE_STATUSES:
+        raise HTTPException(
+            status_code=422,
+            detail=f"Unsupported queue status '{status_update.status}'.",
+        )
+    entry.status = new_status
 
     await db.commit()
     await db.refresh(entry)

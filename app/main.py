@@ -1,13 +1,16 @@
+import asyncio
+import contextlib
+import logging
+import os
 from contextlib import asynccontextmanager
+
 from fastapi import FastAPI, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.staticfiles import StaticFiles
-import os
-
 
 
 from app.core.config import settings
-from app.core.database import init_db
+from app.core.database import AsyncSessionLocal, init_db
 from app.core.websocket import ws_manager
 from app.routers import (
     auth_router,
@@ -18,6 +21,31 @@ from app.routers import (
 )
 from app.routers.patients import router as patients_router  # NEW
 from app.routers.masters import router as masters_router    # NEW
+from app.routers.care_messages import router as care_router  # NEW
+from app.services.care_cleanup import run_care_cleanup       # NEW
+
+
+logging.basicConfig(level=logging.INFO)
+logger = logging.getLogger("nobicare.main")
+
+
+CARE_CLEANUP_INTERVAL_SECONDS = 60 * 60  # once per hour
+
+
+
+
+async def _care_cleanup_loop() -> None:
+    """Runs the care message cleanup now, then once every hour. Errors never stop the loop."""
+    while True:
+        try:
+            async with AsyncSessionLocal() as session:
+                await run_care_cleanup(session)
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            logger.exception("Care cleanup failed. It will retry in one hour.")
+        await asyncio.sleep(CARE_CLEANUP_INTERVAL_SECONDS)
+
 
 
 
@@ -27,9 +55,18 @@ async def lifespan(app: FastAPI):
     print(f"🚀 Initializing {settings.PROJECT_NAME} Database...")
     await init_db()
     print("✅ Database tables and extensions verified.")
+
+    cleanup_task = asyncio.create_task(_care_cleanup_loop())
+    print("🧹 Care message cleanup scheduled (hourly).")
+
     yield
-    # Shutdown logic (if any)
+
+    # Shutdown logic
+    cleanup_task.cancel()
+    with contextlib.suppress(asyncio.CancelledError):
+        await cleanup_task
     print("🛑 Shutting down backend gracefully...")
+
 
 
 
@@ -39,6 +76,7 @@ app = FastAPI(
     version="1.0.0",
     lifespan=lifespan,
 )
+
 
 
 
@@ -61,9 +99,11 @@ app.add_middleware(
 
 
 
+
 # Mount local uploads directory for static file access
 if hasattr(settings, "UPLOAD_DIR") and os.path.exists(settings.UPLOAD_DIR):
     app.mount("/storage/uploads", StaticFiles(directory=settings.UPLOAD_DIR), name="uploads")
+
 
 
 
@@ -77,6 +117,8 @@ app.include_router(ops_router)
 app.include_router(ai_router)
 app.include_router(patients_router)  # NEW
 app.include_router(masters_router)   # NEW
+app.include_router(care_router)      # NEW
+
 
 
 
@@ -96,6 +138,7 @@ async def websocket_queue_endpoint(websocket: WebSocket):
 
 
 
+
 @app.websocket("/ws/triage")
 async def websocket_triage_endpoint(websocket: WebSocket):
     """High-acuity emergency alerts (ESI-1 / ESI-2) for doctor dashboards"""
@@ -105,6 +148,7 @@ async def websocket_triage_endpoint(websocket: WebSocket):
             await websocket.receive_text()
     except WebSocketDisconnect:
         ws_manager.disconnect(websocket, channel="triage")
+
 
 
 

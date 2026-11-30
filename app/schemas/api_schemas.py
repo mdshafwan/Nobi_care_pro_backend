@@ -1,7 +1,8 @@
 from datetime import date, datetime
 from typing import List, Optional, Dict, Any
-from pydantic import BaseModel, ConfigDict, field_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 from pydantic.alias_generators import to_camel
+
 
 
 
@@ -20,10 +21,12 @@ class CamelModel(BaseModel):
 
 
 
+
 # 1. AUTHENTICATION & USER SCHEMAS
 class LoginRequest(CamelModel):
     username: str
     password: str
+
 
 
 
@@ -44,6 +47,7 @@ class UserResponse(CamelModel):
 
 
 
+
 class TokenResponse(CamelModel):
     access_token: str
     token_type: str = "bearer"
@@ -56,13 +60,16 @@ class TokenResponse(CamelModel):
 
 
 
+
 # 2. SYMPTOM CHECKER & ML SCHEMAS
+
 
 
 
 class LegacyPredictionRequest(BaseModel):
     """Compatible with your original test script: {"symptoms": ["vomiting", "acidity"]}"""
     symptoms: List[str]
+
 
 
 
@@ -74,10 +81,12 @@ class LegacyPredictionResponse(BaseModel):
 
 
 
+
 class DifferentialItem(CamelModel):
     disease: str
     confidence: float
     concordance_percent: float
+
 
 
 
@@ -97,7 +106,9 @@ class DifferentialPredictionResponse(CamelModel):
 
 
 
+
 # 3. RECEPTIONIST REQUESTS & OPD QUEUE SCHEMAS
+
 
 
 
@@ -114,12 +125,14 @@ class TokenRequestCreate(CamelModel):
 
 
 
+
 class TokenRequestApprove(CamelModel):
     doctor_assigned: str
     department: str = "Internal Medicine"
     chamber: str = "Room 302"
     fee: float = 50.0
     priority: Optional[str] = "Routine"
+
 
 
 
@@ -142,6 +155,7 @@ class TokenRequestOut(CamelModel):
 
 
 
+
 class OpdQueueOut(CamelModel):
     id: str
     token_number: str
@@ -159,8 +173,10 @@ class OpdQueueOut(CamelModel):
 
 
 
+
 class QueueStatusUpdate(CamelModel):
     status: str  # WAITING, IN_CONSULTATION, COMPLETED, CANCELLED
+
 
 
 
@@ -170,10 +186,12 @@ class QueueStatusUpdate(CamelModel):
 
 
 
+
 class PrescriptionItem(CamelModel):
     medication: str
     dosage: str
     duration: str
+
 
 
 
@@ -194,6 +212,7 @@ class EncounterCreate(CamelModel):
 
 
 
+
 class EncounterOut(CamelModel):
     id: int
     mrn: str
@@ -210,6 +229,7 @@ class EncounterOut(CamelModel):
 
 
 
+
 # 5. PATIENT INTAKE (RECEPTION PROVISIONING)
 class PatientIntakeCreate(CamelModel):
     # Required
@@ -219,12 +239,23 @@ class PatientIntakeCreate(CamelModel):
     gender: str
 
 
+
     # Optional demographics
     email: Optional[str] = None
     address: Optional[str] = None
     blood_group: str = "O+"
     allergies: List[str] = []
     emergency_contact: Optional[str] = None
+
+
+
+    # Attendant or relative / partner (optional). Saved on the patient profile.
+    # Blank values are treated as not given. For a returning patient, blank values
+    # leave the existing profile details unchanged.
+    attendant_name: Optional[str] = Field(default=None, max_length=150)
+    attendant_relation: Optional[str] = Field(default=None, max_length=50)
+    attendant_phone: Optional[str] = Field(default=None, max_length=20)
+
 
 
     # Visit details (sent by the receptionist form)
@@ -238,6 +269,7 @@ class PatientIntakeCreate(CamelModel):
     payment_method: Optional[str] = None
 
 
+
     @field_validator("dob")
     @classmethod
     def validate_dob(cls, value: str) -> str:
@@ -249,6 +281,29 @@ class PatientIntakeCreate(CamelModel):
         if parsed > date.today():
             raise ValueError("dob cannot be in the future")
         return value
+
+
+
+    @field_validator("attendant_name", "attendant_relation", "attendant_phone", mode="before")
+    @classmethod
+    def blank_attendant_to_none(cls, value: Optional[str]) -> Optional[str]:
+        if value is None:
+            return None
+        cleaned = str(value).strip()
+        return cleaned or None
+
+
+
+    @field_validator("attendant_phone")
+    @classmethod
+    def validate_attendant_phone(cls, value: Optional[str]) -> Optional[str]:
+        if value is None:
+            return None
+        digits = "".join(ch for ch in value if ch.isdigit())
+        if len(digits) < 7:
+            raise ValueError("attendant phone must have at least 7 digits")
+        return value
+
 
 
 
@@ -266,6 +321,7 @@ class PatientIntakeResponse(CamelModel):
 
 
 
+
 # 6. LAB REPORTS & OCR EXTRACTION SCHEMAS
 class BiomarkerItem(CamelModel):
     analyte: str
@@ -273,6 +329,7 @@ class BiomarkerItem(CamelModel):
     unit: str
     ref_range: str
     status: str  # NORMAL, LOW, HIGH, CRITICAL_LOW, CRITICAL_HIGH
+
 
 
 
@@ -291,6 +348,7 @@ class LabReportOut(CamelModel):
 
 
 
+
 # 7. HOSPITAL OPERATIONS & BED MANAGEMENT
 class HospitalBedOut(CamelModel):
     id: str
@@ -305,10 +363,12 @@ class HospitalBedOut(CamelModel):
 
 
 
+
 class BedAssignRequest(CamelModel):
     bed_id: str
     patient_mrn: str
     patient_name: str
+
 
 
 
@@ -326,11 +386,13 @@ class FinancialLedgerOut(CamelModel):
 
 
 
+
 # 8. AGENTIC AI COPILOT SCHEMAS
 class AgentChatRequest(CamelModel):
     message: str
     patient_mrn: Optional[str] = None
     session_id: Optional[str] = "default"
+
 
 
 

@@ -1,12 +1,42 @@
-from datetime import datetime
-from typing import List, Optional, Dict, Any
-from sqlalchemy import String, Integer, Float, Boolean, DateTime, Text, JSON, ForeignKey
+from datetime import datetime, timezone
+from typing import Any, Dict, List, Optional
+
+
+from sqlalchemy import (
+    JSON,
+    Boolean,
+    DateTime,
+    Float,
+    ForeignKey,
+    Index,
+    Integer,
+    String,
+    Text,
+    UniqueConstraint,
+    text,
+)
 from sqlalchemy.orm import Mapped, mapped_column
+
+
 from app.core.database import Base
+
+
+def utc_now_naive() -> datetime:
+    """
+    Current UTC time as a naive datetime.
+    Used by the newer tables. asyncpg rejects timezone-aware values
+    for TIMESTAMP WITHOUT TIME ZONE columns.
+    """
+    return datetime.now(timezone.utc).replace(tzinfo=None)
 
 
 class User(Base):
     __tablename__ = "users"
+
+    # Emails are unique regardless of case. Empty emails (NULL) do not collide.
+    __table_args__ = (
+        Index("uq_users_email_lower", text("lower(email)"), unique=True),
+    )
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
     staff_or_mrn_id: Mapped[str] = mapped_column(String(50), unique=True, index=True)
@@ -37,6 +67,11 @@ class PatientProfile(Base):
     blood_group: Mapped[str] = mapped_column(String(10), default="O+")
     allergies: Mapped[List[str]] = mapped_column(JSON, default=list)
     emergency_contact: Mapped[Optional[str]] = mapped_column(String(150), nullable=True)
+    # Relative or partner, entered at walk-in intake and shown to the doctor.
+    attendant_name: Mapped[Optional[str]] = mapped_column(String(150), nullable=True)
+    attendant_relation: Mapped[Optional[str]] = mapped_column(String(50), nullable=True)
+    attendant_phone: Mapped[Optional[str]] = mapped_column(String(50), nullable=True)
+    no_prior_visits: Mapped[bool] = mapped_column(Boolean, default=False)
     created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow)
 
 
@@ -86,26 +121,54 @@ class ClinicalEncounter(Base):
     specialty: Mapped[str] = mapped_column(String(100))
     visit_date: Mapped[str] = mapped_column(String(30))
     facility: Mapped[str] = mapped_column(String(150), default="Nobi Care Metro Hospital")
+    visit_source: Mapped[str] = mapped_column(String(20), default="HOSPITAL")
+    # One consultation per OPD token. The database rejects a second save on the same token.
+    opd_token_id: Mapped[Optional[str]] = mapped_column(
+        String(50), ForeignKey("opd_queue.id"), unique=True, nullable=True
+    )
+    # Set when the consultation was made as part of an admission.
+    admission_id: Mapped[Optional[str]] = mapped_column(
+        String(50), ForeignKey("admissions.id"), nullable=True, index=True
+    )
     vitals: Mapped[Dict[str, Any]] = mapped_column(JSON, default=dict)
+    subjective: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
+    objective: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
+    assessment: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
+    plan: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
     primary_diagnosis: Mapped[str] = mapped_column(String(255))
     secondary_diagnosis: Mapped[Optional[str]] = mapped_column(String(255), nullable=True)
     clinical_remarks: Mapped[str] = mapped_column(Text)
     prescriptions: Mapped[List[Dict[str, str]]] = mapped_column(JSON, default=list)
+    # Symptom names picked from the symptom master, stored by original name so they match the checker.
+    symptoms: Mapped[List[str]] = mapped_column(JSON, default=list)
     created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow)
 
 
 class PatientVital(Base):
+    """
+    One vitals reading. Recorded by a doctor during a consultation, at admission, or on the ward.
+    Every value is optional. A value that was not measured stays empty. It is never filled with a default.
+    Units: blood_sugar in mg/dL, temperature in Fahrenheit.
+    blood_sugar_type is FASTING or RANDOM.
+    """
+
     __tablename__ = "patient_vitals"
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
     mrn: Mapped[str] = mapped_column(String(50), index=True)
-    systolic: Mapped[int] = mapped_column(Integer)
-    diastolic: Mapped[int] = mapped_column(Integer)
-    heart_rate: Mapped[int] = mapped_column(Integer)
-    spo2: Mapped[int] = mapped_column(Integer, default=98)
-    blood_sugar: Mapped[float] = mapped_column(Float, default=98.0)
-    temperature: Mapped[float] = mapped_column(Float, default=98.6)
+    # Set when the reading was taken on an admission (ward round or admit step).
+    admission_id: Mapped[Optional[str]] = mapped_column(
+        String(50), ForeignKey("admissions.id"), nullable=True, index=True
+    )
+    systolic: Mapped[Optional[int]] = mapped_column(Integer, nullable=True)
+    diastolic: Mapped[Optional[int]] = mapped_column(Integer, nullable=True)
+    heart_rate: Mapped[Optional[int]] = mapped_column(Integer, nullable=True)
+    spo2: Mapped[Optional[int]] = mapped_column(Integer, nullable=True)
+    blood_sugar: Mapped[Optional[float]] = mapped_column(Float, nullable=True)
+    blood_sugar_type: Mapped[Optional[str]] = mapped_column(String(20), nullable=True)
+    temperature: Mapped[Optional[float]] = mapped_column(Float, nullable=True)
     notes: Mapped[Optional[str]] = mapped_column(String(255), nullable=True)
+    recorded_by: Mapped[Optional[str]] = mapped_column(String(150), nullable=True)
     recorded_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow)
 
 
@@ -115,8 +178,10 @@ class Prescription(Base):
     id: Mapped[str] = mapped_column(String(50), primary_key=True)
     mrn: Mapped[str] = mapped_column(String(50), index=True)
     encounter_id: Mapped[Optional[int]] = mapped_column(Integer, nullable=True)
+    item_type: Mapped[str] = mapped_column(String(20), default="MEDICINE")
     medication_name: Mapped[str] = mapped_column(String(150))
     dosage: Mapped[str] = mapped_column(String(50))
+    route: Mapped[Optional[str]] = mapped_column(String(20), nullable=True)
     frequency: Mapped[str] = mapped_column(String(50))
     meal: Mapped[str] = mapped_column(String(50), default="After Food")
     instructions: Mapped[str] = mapped_column(String(255), default="Take orally")
@@ -124,37 +189,6 @@ class Prescription(Base):
     status: Mapped[str] = mapped_column(String(30), default="active")
     taken_today: Mapped[bool] = mapped_column(Boolean, default=False)
     adherence_score: Mapped[int] = mapped_column(Integer, default=100)
-    created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow)
-
-
-class InpatientAdmission(Base):
-    __tablename__ = "admissions"
-
-    id: Mapped[str] = mapped_column(String(50), primary_key=True)
-    mrn: Mapped[str] = mapped_column(String(50), index=True)
-    ward: Mapped[str] = mapped_column(String(100))
-    bed_number: Mapped[str] = mapped_column(String(50))
-    attending_physician: Mapped[str] = mapped_column(String(150))
-    admitted_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow)
-    discharged_at: Mapped[Optional[datetime]] = mapped_column(DateTime, nullable=True)
-    recovery_status: Mapped[str] = mapped_column(String(100), default="Recovered & Released")
-    diagnosis: Mapped[str] = mapped_column(String(255))
-    is_active: Mapped[bool] = mapped_column(Boolean, default=False)
-
-
-class LabReport(Base):
-    __tablename__ = "lab_reports"
-
-    id: Mapped[str] = mapped_column(String(50), primary_key=True)
-    mrn: Mapped[str] = mapped_column(String(50), index=True)
-    patient_name: Mapped[str] = mapped_column(String(150))
-    test_name: Mapped[str] = mapped_column(String(150))
-    collection_date: Mapped[str] = mapped_column(String(30))
-    file_path: Mapped[str] = mapped_column(String(255))
-    status: Mapped[str] = mapped_column(String(30), default="PROCESSING")
-    biomarkers: Mapped[List[Dict[str, Any]]] = mapped_column(JSON, default=list)
-    ai_summary: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
-    has_critical: Mapped[bool] = mapped_column(Boolean, default=False)
     created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow)
 
 
@@ -171,15 +205,79 @@ class HospitalBed(Base):
     daily_rate: Mapped[float] = mapped_column(Float, default=150.0)
 
 
+class InpatientAdmission(Base):
+    __tablename__ = "admissions"
+
+    # Only one active admission per bed, and only one active admission per patient.
+    # The database enforces both, even if two requests race.
+    __table_args__ = (
+        Index(
+            "uq_admissions_one_active_per_bed",
+            "bed_id",
+            unique=True,
+            postgresql_where=text("is_active = true"),
+        ),
+        Index(
+            "uq_admissions_one_active_per_mrn",
+            "mrn",
+            unique=True,
+            postgresql_where=text("is_active = true"),
+        ),
+    )
+
+    id: Mapped[str] = mapped_column(String(50), primary_key=True)
+    mrn: Mapped[str] = mapped_column(String(50), index=True)
+    bed_id: Mapped[Optional[str]] = mapped_column(String(50), ForeignKey("hospital_beds.id"), nullable=True)
+    # The OPD token this admission closed. Admission closes the token in one step.
+    opd_token_id: Mapped[Optional[str]] = mapped_column(String(50), ForeignKey("opd_queue.id"), nullable=True)
+    ward: Mapped[str] = mapped_column(String(100))
+    bed_number: Mapped[str] = mapped_column(String(50))
+    attending_physician: Mapped[str] = mapped_column(String(150))
+    admitted_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow)
+    discharged_at: Mapped[Optional[datetime]] = mapped_column(DateTime, nullable=True)
+    recovery_status: Mapped[str] = mapped_column(String(100), default="Recovered & Released")
+    diagnosis: Mapped[str] = mapped_column(String(255))
+    is_active: Mapped[bool] = mapped_column(Boolean, default=False)
+    # Daily bed rate, copied from the bed at admission. A later rate change does not change this bill.
+    bed_daily_rate: Mapped[float] = mapped_column(Float, default=0.0)
+    # Set when the bill is settled (after discharge). A settled bill cannot change.
+    bill_settled_at: Mapped[Optional[datetime]] = mapped_column(DateTime, nullable=True)
+    bill_settled_by: Mapped[Optional[str]] = mapped_column(String(150), nullable=True)
+
+
+class LabReport(Base):
+    __tablename__ = "lab_reports"
+
+    id: Mapped[str] = mapped_column(String(50), primary_key=True)
+    mrn: Mapped[str] = mapped_column(String(50), index=True)
+    admission_id: Mapped[Optional[str]] = mapped_column(
+        String(50), ForeignKey("admissions.id"), nullable=True, index=True
+    )
+    patient_name: Mapped[str] = mapped_column(String(150))
+    test_name: Mapped[str] = mapped_column(String(150))
+    collection_date: Mapped[str] = mapped_column(String(30))
+    file_path: Mapped[str] = mapped_column(String(255))
+    status: Mapped[str] = mapped_column(String(30), default="PROCESSING")
+    biomarkers: Mapped[List[Dict[str, Any]]] = mapped_column(JSON, default=list)
+    ai_summary: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
+    has_critical: Mapped[bool] = mapped_column(Boolean, default=False)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow)
+
+
 class FinancialLedger(Base):
     __tablename__ = "financial_ledger"
 
     id: Mapped[str] = mapped_column(String(50), primary_key=True)
     mrn: Mapped[str] = mapped_column(String(50), index=True)
+    admission_id: Mapped[Optional[str]] = mapped_column(
+        String(50), ForeignKey("admissions.id"), nullable=True, index=True
+    )
     patient_name: Mapped[str] = mapped_column(String(150))
     transaction_type: Mapped[str] = mapped_column(String(100))
     amount: Mapped[float] = mapped_column(Float)
     payment_method: Mapped[str] = mapped_column(String(50), default="Card / Copay")
+    # Card or UPI reference (for example a transaction id). Empty for cash.
+    reference: Mapped[Optional[str]] = mapped_column(String(100), nullable=True)
     status: Mapped[str] = mapped_column(String(30), default="PAID")
     created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow)
 
@@ -193,3 +291,104 @@ class AuditLog(Base):
     action: Mapped[str] = mapped_column(String(255))
     ip_address: Mapped[str] = mapped_column(String(50), default="127.0.0.1")
     timestamp: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow)
+
+
+class PriceItem(Base):
+    """Charge per unit for medicines, injections, IV fluids and tests. Edited without code changes."""
+
+    __tablename__ = "price_list"
+
+    __table_args__ = (
+        UniqueConstraint("item_type", "item_name", name="uq_price_item"),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    item_type: Mapped[str] = mapped_column(String(20), index=True)  # MEDICINE, INJECTION, IV_FLUID, TEST
+    item_name: Mapped[str] = mapped_column(String(150))
+    unit: Mapped[str] = mapped_column(String(50))  # e.g. "per tablet", "per bottle", "per dose", "per test"
+    unit_price: Mapped[float] = mapped_column(Float)
+    is_active: Mapped[bool] = mapped_column(Boolean, default=True)
+    updated_at: Mapped[datetime] = mapped_column(DateTime, default=utc_now_naive)
+
+
+class AdmissionOrder(Base):
+    """
+    One row per order on an admission. Orders are stopped, never deleted.
+    The charge is saved with the order. unit_price is copied at order time,
+    so later price changes do not change past bills.
+
+    billing_removed marks a line the receptionist took off the bill (returned, not taken,
+    or brought from outside). The row stays. Removal does not change the order status.
+    """
+
+    __tablename__ = "admission_orders"
+
+    id: Mapped[str] = mapped_column(String(50), primary_key=True)
+    admission_id: Mapped[str] = mapped_column(String(50), ForeignKey("admissions.id"), index=True)
+    mrn: Mapped[str] = mapped_column(String(50), index=True)
+    order_type: Mapped[str] = mapped_column(String(20))  # MEDICINE, INJECTION, IV_FLUID, TEST
+    item_name: Mapped[str] = mapped_column(String(150))
+    dose: Mapped[Optional[str]] = mapped_column(String(100), nullable=True)
+    route: Mapped[Optional[str]] = mapped_column(String(10), nullable=True)  # IV, IM, SC for injections
+    frequency: Mapped[Optional[str]] = mapped_column(String(50), nullable=True)
+    duration_days: Mapped[Optional[int]] = mapped_column(Integer, nullable=True)
+    instructions: Mapped[Optional[str]] = mapped_column(String(255), nullable=True)
+    quantity: Mapped[int] = mapped_column(Integer, default=1)
+    unit_price: Mapped[float] = mapped_column(Float)
+    total_amount: Mapped[float] = mapped_column(Float)
+    status: Mapped[str] = mapped_column(String(20), default="ACTIVE")  # ACTIVE or STOPPED
+    ordered_by: Mapped[str] = mapped_column(String(150))
+    ordered_at: Mapped[datetime] = mapped_column(DateTime, default=utc_now_naive)
+    stopped_by: Mapped[Optional[str]] = mapped_column(String(150), nullable=True)
+    stopped_at: Mapped[Optional[datetime]] = mapped_column(DateTime, nullable=True)
+    # For TEST orders: the pending lab report this order created.
+    lab_report_id: Mapped[Optional[str]] = mapped_column(
+        String(50), ForeignKey("lab_reports.id"), nullable=True
+    )
+    # Billing removal (see class note). Set by the receptionist, with a required reason.
+    billing_removed: Mapped[bool] = mapped_column(Boolean, default=False)
+    billing_removed_by: Mapped[Optional[str]] = mapped_column(String(150), nullable=True)
+    billing_removed_at: Mapped[Optional[datetime]] = mapped_column(DateTime, nullable=True)
+    billing_removed_reason: Mapped[Optional[str]] = mapped_column(String(255), nullable=True)
+
+
+class DiseaseMaster(Base):
+    """
+    Diseases from the symptom checker dataset (41 rows).
+    original_name is kept exactly as the checker's model uses it. display_name is cleaned for screens.
+    icd10_code stays empty until a person has verified it. Only diseases with a code can be picked as a diagnosis.
+    """
+
+    __tablename__ = "disease_master"
+
+    __table_args__ = (
+        UniqueConstraint("original_name", name="uq_disease_original_name"),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    original_name: Mapped[str] = mapped_column(String(150))
+    display_name: Mapped[str] = mapped_column(String(150))
+    precaution_1: Mapped[Optional[str]] = mapped_column(String(255), nullable=True)
+    precaution_2: Mapped[Optional[str]] = mapped_column(String(255), nullable=True)
+    precaution_3: Mapped[Optional[str]] = mapped_column(String(255), nullable=True)
+    precaution_4: Mapped[Optional[str]] = mapped_column(String(255), nullable=True)
+    icd10_code: Mapped[Optional[str]] = mapped_column(String(20), nullable=True)
+    is_active: Mapped[bool] = mapped_column(Boolean, default=True)
+
+
+class SymptomMaster(Base):
+    """
+    Symptoms from the symptom checker dataset header row.
+    original_name is kept exactly as the checker's model uses it. display_name is cleaned for screens.
+    """
+
+    __tablename__ = "symptom_master"
+
+    __table_args__ = (
+        UniqueConstraint("original_name", name="uq_symptom_original_name"),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    original_name: Mapped[str] = mapped_column(String(150))
+    display_name: Mapped[str] = mapped_column(String(150))
+    is_active: Mapped[bool] = mapped_column(Boolean, default=True)

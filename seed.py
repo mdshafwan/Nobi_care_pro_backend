@@ -1,553 +1,902 @@
 """
-Nobi Care Pro - demo database seeder.
+Demo database seed for Nobi Care Pro.
 
-Run from the project root with uvicorn STOPPED:
+Run from the project root:
     python -m seed
 
-WARNING: this drops and recreates ALL tables. Existing data is erased.
+WARNING: this drops and recreates every table. All existing data is replaced.
+Sign out in every browser before running it, because stored tokens point at old user ids.
+
+Seeded state:
+- 4 staff accounts and 3 patient accounts (Liam, Maya, Omar).
+- Attendant name, relation and phone for each patient (demo values).
+- OPD tokens: TK-101 (Liam, completed), TK-102 (Omar, completed by admission), TK-103 (Maya, waiting).
+- 12 beds. Omar is an active inpatient in GW-101 at the GW-101 daily rate (1,500), copied onto his admission.
+  The bed charge is calculated on the bill, not stored as a row.
+- Liam's consultation on TK-101. Omar's consultation and admission (adm-seed-0001) on TK-102.
+- Price list (23 rows) and four orders for Omar (order lines total 840).
+- Ledger: three OPD fees and Omar's 25,000 deposit (total 26,500).
+- Seven days of vitals for each patient. Blood sugar is recorded on every other reading (FASTING or RANDOM).
+  Unmeasured values are left empty. Omar's latest reading is linked to his admission.
+- Lab reports, and one audit row.
+- Disease master (41 rows, precautions and ICD-10 codes). Chronic cholestasis has no ICD-10 code and cannot be picked as a diagnosis.
+- Symptom master (from the symptom checker dataset header, duplicates removed).
 """
 import asyncio
-import json
-import logging
-import random
-import uuid
-from datetime import date, datetime, timedelta, timezone
+from datetime import date, datetime, timedelta
+from typing import Any, Dict, List, Optional
 
-from sqlalchemy import Date, DateTime, String, event
-from sqlalchemy import inspect as sa_inspect
-from sqlalchemy.ext.asyncio import async_sessionmaker
-from sqlalchemy.orm import Session as SyncSession
 
-from app.core.database import Base, engine
-from app.core.security import get_password_hash as hash_password
+from app.core.database import AsyncSessionLocal, Base, engine
+from app.core.security import get_password_hash
 from app.models.domain import (
-    User,
-    PatientProfile,
-    OpdQueue,
+    AdmissionOrder,
+    AuditLog,
     ClinicalEncounter,
-    PatientVital,
-    Prescription,
+    DiseaseMaster,
+    FinancialLedger,
+    HospitalBed,
     InpatientAdmission,
     LabReport,
-    HospitalBed,
-    FinancialLedger,
-    AuditLog,
+    OpdQueue,
+    PatientProfile,
+    PatientVital,
+    PriceItem,
+    Prescription,
+    SymptomMaster,
+    User,
+    utc_now_naive,
 )
 
-logging.basicConfig(level=logging.INFO, format="%(levelname)s:%(name)s:%(message)s")
-logger = logging.getLogger("seed")
 
-random.seed(42)
+DOCTOR_NAME = "Dr. Sarah Jenkins"
+DOCTOR_DEPARTMENT = "Internal Medicine & Cardiology"
+MAIN_FACILITY = "Nobi Care Pro Main Campus"
+OPD_FEE = 500.0
+ADMISSION_DEPOSIT = 25000.0
+ADMISSION_DEPOSIT_LABEL = "Admission Deposit"
+OPD_FEE_LABEL = "OPD Consultation Fee"
 
 
-# ---------------------------------------------------------------------------
-# Type coercion: makes Python values match the real PostgreSQL column types
-# (several columns such as dob, visit_date, actor_id are VARCHAR).
-# Also fills string primary keys that have no default (financial_ledger.id).
-# ---------------------------------------------------------------------------
-@event.listens_for(SyncSession, "before_flush")
-def coerce_column_types(session, flush_context, instances):
-    # 1) Fill string primary keys that have no default (fixes financial_ledger.id)
-    for obj in list(session.new):
-        mapper = sa_inspect(obj).mapper
-        for pk_col in mapper.primary_key:
-            if not isinstance(pk_col.type, String):
-                continue
-            if pk_col.default is not None or pk_col.server_default is not None:
-                continue
-            attr = mapper.get_property_by_column(pk_col)
-            if getattr(obj, attr.key) is None:
-                setattr(obj, attr.key, str(uuid.uuid4()))
-
-    # 2) Coerce every value to its real column type
-    for obj in list(session.new) + list(session.dirty):
-        mapper = sa_inspect(obj).mapper
-        for attr in mapper.column_attrs:
-            value = getattr(obj, attr.key)
-            if value is None:
-                continue
-            col_type = attr.columns[0].type
-
-            if isinstance(col_type, String):
-                if isinstance(value, (dict, list)):
-                    setattr(obj, attr.key, json.dumps(value))
-                elif isinstance(value, (date, datetime)):
-                    setattr(obj, attr.key, value.isoformat())
-                elif isinstance(value, (int, float)) and not isinstance(value, bool):
-                    setattr(obj, attr.key, str(value))
-
-            elif isinstance(col_type, Date):
-                if isinstance(value, str):
-                    setattr(obj, attr.key, date.fromisoformat(value[:10]))
-                elif isinstance(value, datetime):
-                    setattr(obj, attr.key, value.date())
-
-            elif isinstance(col_type, DateTime):
-                if isinstance(value, str):
-                    setattr(obj, attr.key, datetime.fromisoformat(value))
-                elif type(value) is date:
-                    setattr(obj, attr.key, datetime.combine(value, datetime.min.time()))
+LIAM_MRN = "MRN-2025-0001"
+MAYA_MRN = "MRN-2025-0002"
+OMAR_MRN = "MRN-2025-0003"
+ADMISSION_ID = "adm-seed-0001"
 
 
 # ---------------------------------------------------------------------------
-# Helpers
+# Time helpers
 # ---------------------------------------------------------------------------
-def utc_now() -> datetime:
-    # Columns are TIMESTAMP WITHOUT TIME ZONE, so store naive UTC.
-    return datetime.now(timezone.utc).replace(tzinfo=None)
 
 
-def digits_only(phone: str) -> str:
-    return "".join(ch for ch in phone if ch.isdigit())
+def days_ago(days: int) -> datetime:
+    return utc_now_naive() - timedelta(days=days)
 
 
-def login_username(first_name: str, phone: str) -> str:
-    return f"{first_name.lower()}{digits_only(phone)[-4:]}"
+def hours_ago(hours: int) -> datetime:
+    return utc_now_naive() - timedelta(hours=hours)
 
 
-def login_password(first_name: str) -> str:
-    return f"{first_name.lower()}@123"
+def minutes_ago(minutes: int) -> datetime:
+    return utc_now_naive() - timedelta(minutes=minutes)
+
+
+def day_string(days: int) -> str:
+    return (date.today() - timedelta(days=days)).isoformat()
 
 
 # ---------------------------------------------------------------------------
-# Demo data
+# Symptom checker masters
 # ---------------------------------------------------------------------------
-STAFF = [
-    {
-        "staff_or_mrn_id": "SEC-990184",
-        "role": "super_admin",
-        "username": "superadmin",
-        "password": "super123",
-        "full_name": "Super Administrator",
-        "email": "superadmin@nobicare.local",
-        "phone": "5550000001",
-        "department": "Administration",
-        "chamber": "Administrative Office",
-        "opd_fee": 0.0,
-        "is_on_duty": True,
-    },
-    {
-        "staff_or_mrn_id": "ADM-001948",
-        "role": "admin",
-        "username": "admin",
-        "password": "admin123",
-        "full_name": "Hospital Administrator",
-        "email": "admin@nobicare.local",
-        "phone": "5550000002",
-        "department": "Administration",
-        "chamber": "Administrative Office",
-        "opd_fee": 0.0,
-        "is_on_duty": True,
-    },
-    {
-        "staff_or_mrn_id": "DOC-482910",
-        "role": "doctor",
-        "username": "doctor",
-        "password": "doctor123",
-        "full_name": "Dr. Sarah Jenkins",
-        "email": "sarah.jenkins@nobicare.local",
-        "phone": "5550000003",
-        "department": "Internal Medicine & Cardiology",
-        "chamber": "Room 302",
-        "opd_fee": 50.0,
-        "is_on_duty": True,
-    },
-    {
-        "staff_or_mrn_id": "REC-104288",
-        "role": "receptionist",
-        "username": "receptionist",
-        "password": "reception123",
-        "full_name": "Maria Chen",
-        "email": "maria.chen@nobicare.local",
-        "phone": "5550000004",
-        "department": "Front Desk",
-        "chamber": "Reception Desk",
-        "opd_fee": 0.0,
-        "is_on_duty": True,
-    },
+
+
+# (original name exactly as the checker uses it, display name, precaution 1, 2, 3, 4, ICD-10 code)
+# Empty precautions are None. Original names are kept as in the file, except that
+# leading and trailing spaces are removed ("Diabetes ", "Hypertension ").
+# ICD-10 code is None when there is no verified code. A disease with no code cannot be picked as a diagnosis.
+DISEASES: List[tuple] = [
+    ("Drug Reaction", "Drug reaction", "stop irritation", "consult nearest hospital", "stop taking drug", "follow up", "T88.7"),
+    ("Malaria", "Malaria", "Consult nearest hospital", "avoid oily food", "avoid non veg food", "keep mosquitos out", "B54"),
+    ("Allergy", "Allergy", "apply calamine", "cover area with bandage", None, "use ice to compress itching", "T78.4"),
+    ("Hypothyroidism", "Hypothyroidism", "reduce stress", "exercise", "eat healthy", "get proper sleep", "E03.9"),
+    ("Psoriasis", "Psoriasis", "wash hands with warm soapy water", "stop bleeding using pressure", "consult doctor", "salt baths", "L40.9"),
+    ("GERD", "GERD", "avoid fatty spicy food", "avoid lying down after eating", "maintain healthy weight", "exercise", "K21.9"),
+    ("Chronic cholestasis", "Chronic cholestasis", "cold baths", "anti itch medicine", "consult doctor", "eat healthy", None),
+    ("hepatitis A", "Hepatitis A", "Consult nearest hospital", "wash hands through", "avoid fatty spicy food", "medication", "B15.9"),
+    ("Osteoarthristis", "Osteoarthritis", "acetaminophen", "consult nearest hospital", "follow up", "salt baths", "M19.9"),
+    ("(vertigo) Paroymsal  Positional Vertigo", "Paroxysmal positional vertigo", "lie down", "avoid sudden change in body", "avoid abrupt head movment", "relax", "H81.1"),
+    ("Hypoglycemia", "Hypoglycemia", "lie down on side", "check in pulse", "drink sugary drinks", "consult doctor", "E16.2"),
+    ("Acne", "Acne", "bath twice", "avoid fatty spicy food", "drink plenty of water", "avoid too many products", "L70.9"),
+    ("Diabetes", "Diabetes", "have balanced diet", "exercise", "consult doctor", "follow up", "E14.9"),
+    ("Impetigo", "Impetigo", "soak affected area in warm water", "use antibiotics", "remove scabs with wet compressed cloth", "consult doctor", "L01.0"),
+    ("Hypertension", "Hypertension", "meditation", "salt baths", "reduce stress", "get proper sleep", "I10"),
+    ("Peptic ulcer diseae", "Peptic ulcer disease", "avoid fatty spicy food", "consume probiotic food", "eliminate milk", "limit alcohol", "K27.9"),
+    ("Dimorphic hemmorhoids(piles)", "Dimorphic hemorrhoids (piles)", "avoid fatty spicy food", "consume witch hazel", "warm bath with epsom salt", "consume alovera juice", "I84.9"),
+    ("Common Cold", "Common cold", "drink vitamin c rich drinks", "take vapour", "avoid cold food", "keep fever in check", "J00"),
+    ("Chicken pox", "Chickenpox", "use neem in bathing", "consume neem leaves", "take vaccine", "avoid public places", "B01.9"),
+    ("Cervical spondylosis", "Cervical spondylosis", "use heating pad or cold pack", "exercise", "take otc pain reliver", "consult doctor", "M47.8"),
+    ("Hyperthyroidism", "Hyperthyroidism", "eat healthy", "massage", "use lemon balm", "take radioactive iodine treatment", "E05.9"),
+    ("Urinary tract infection", "Urinary tract infection", "drink plenty of water", "increase vitamin c intake", "drink cranberry juice", "take probiotics", "N39.0"),
+    ("Varicose veins", "Varicose veins", "lie down flat and raise the leg high", "use oinments", "use vein compression", "dont stand still for long", "I83.9"),
+    ("AIDS", "AIDS", "avoid open cuts", "wear ppe if possible", "consult doctor", "follow up", "B24"),
+    ("Paralysis (brain hemorrhage)", "Paralysis (brain hemorrhage)", "massage", "eat healthy", "exercise", "consult doctor", "I61.9"),
+    ("Typhoid", "Typhoid", "eat high calorie vegitables", "antiboitic therapy", "consult doctor", "medication", "A01.0"),
+    ("Hepatitis B", "Hepatitis B", "consult nearest hospital", "vaccination", "eat healthy", "medication", "B16.9"),
+    ("Fungal infection", "Fungal infection", "bath twice", "use detol or neem in bathing water", "keep infected area dry", "use clean cloths", "B49"),
+    ("Hepatitis C", "Hepatitis C", "Consult nearest hospital", "vaccination", "eat healthy", "medication", "B17.1"),
+    ("Migraine", "Migraine", "meditation", "reduce stress", "use poloroid glasses in sun", "consult doctor", "G43.9"),
+    ("Bronchial Asthma", "Bronchial asthma", "switch to loose cloothing", "take deep breaths", "get away from trigger", "seek help", "J45.9"),
+    ("Alcoholic hepatitis", "Alcoholic hepatitis", "stop alcohol consumption", "consult doctor", "medication", "follow up", "K70.1"),
+    ("Jaundice", "Jaundice", "drink plenty of water", "consume milk thistle", "eat fruits and high fiberous food", "medication", "R17"),
+    ("Hepatitis E", "Hepatitis E", "stop alcohol consumption", "rest", "consult doctor", "medication", "B17.2"),
+    ("Dengue", "Dengue", "drink papaya leaf juice", "avoid fatty spicy food", "keep mosquitos away", "keep hydrated", "A90"),
+    ("Hepatitis D", "Hepatitis D", "consult doctor", "medication", "eat healthy", "follow up", "B17.0"),
+    ("Heart attack", "Heart attack", "call ambulance", "chew or swallow asprin", "keep calm", None, "I21.9"),
+    ("Pneumonia", "Pneumonia", "consult doctor", "medication", "rest", "follow up", "J18.9"),
+    ("Arthritis", "Arthritis", "exercise", "use hot and cold therapy", "try acupuncture", "massage", "M13.9"),
+    ("Gastroenteritis", "Gastroenteritis", "stop eating solid food for while", "try taking small sips of water", "rest", "ease back into eating", "A09.9"),
+    ("Tuberculosis", "Tuberculosis", "cover mouth", "consult doctor", "medication", "rest", "A16.9"),
 ]
 
-BEDS = [
-    # ward_name, bed_number, bed_type, daily_rate
-    ("General Ward A", "GW-101", "Standard Medical", 150.0),
-    ("General Ward A", "GW-102", "Standard Medical", 150.0),
-    ("General Ward A", "GW-103", "Standard Medical", 150.0),
-    ("General Ward B", "GW-104", "Standard Medical", 150.0),
-    ("Intensive Care Unit", "ICU-201", "Critical Care Bed", 850.0),
-    ("Intensive Care Unit", "ICU-202", "Critical Care Bed", 850.0),
-    ("Intensive Care Unit", "ICU-203", "Critical Care Bed", 850.0),
-    ("Semi-Private Wing", "SP-301", "Semi-Private Electric", 320.0),
-    ("Semi-Private Wing", "SP-302", "Semi-Private Electric", 320.0),
-    ("Private Suite Ward", "PV-401", "Deluxe Electric", 550.0),
-    ("Private Suite Ward", "PV-402", "Deluxe Electric", 550.0),
-    ("Emergency Ward", "ER-001", "Emergency Stretcher", 400.0),
-]
 
-OCCUPIED_BEDS = {
-    "GW-101": ("MRN-2025-0003", "Omar Khan"),
-}
+# Header row of the symptom checker dataset. The last column (prognosis) is the disease label, not a symptom.
+SYMPTOM_HEADER = """
+itching,skin_rash,nodal_skin_eruptions,continuous_sneezing,shivering,chills,joint_pain,stomach_pain,acidity,ulcers_on_tongue,muscle_wasting,vomiting,burning_micturition,spotting_ urination,fatigue,weight_gain,anxiety,cold_hands_and_feets,mood_swings,weight_loss,restlessness,lethargy,patches_in_throat,irregular_sugar_level,cough,high_fever,sunken_eyes,breathlessness,sweating,dehydration,indigestion,headache,yellowish_skin,dark_urine,nausea,loss_of_appetite,pain_behind_the_eyes,back_pain,constipation,abdominal_pain,diarrhoea,mild_fever,yellow_urine,yellowing_of_eyes,acute_liver_failure,fluid_overload,swelling_of_stomach,swelled_lymph_nodes,malaise,blurred_and_distorted_vision,phlegm,throat_irritation,redness_of_eyes,sinus_pressure,runny_nose,congestion,chest_pain,weakness_in_limbs,fast_heart_rate,pain_during_bowel_movements,pain_in_anal_region,bloody_stool,irritation_in_anus,neck_pain,dizziness,cramps,bruising,obesity,swollen_legs,swollen_blood_vessels,puffy_face_and_eyes,enlarged_thyroid,brittle_nails,swollen_extremeties,excessive_hunger,extra_marital_contacts,drying_and_tingling_lips,slurred_speech,knee_pain,hip_joint_pain,muscle_weakness,stiff_neck,swelling_joints,movement_stiffness,spinning_movements,loss_of_balance,unsteadiness,weakness_of_one_body_side,loss_of_smell,bladder_discomfort,foul_smell_of urine,continuous_feel_of_urine,passage_of_gases,internal_itching,toxic_look_(typhos),depression,irritability,muscle_pain,altered_sensorium,red_spots_over_body,belly_pain,abnormal_menstruation,dischromic _patches,watering_from_eyes,increased_appetite,polyuria,family_history,mucoid_sputum,rusty_sputum,lack_of_concentration,visual_disturbances,receiving_blood_transfusion,receiving_unsterile_injections,coma,stomach_bleeding,distention_of_abdomen,history_of_alcohol_consumption,fluid_overload,blood_in_sputum,prominent_veins_on_calf,palpitations,painful_walking,pus_filled_pimples,blackheads,scurring,skin_peeling,silver_like_dusting,small_dents_in_nails,inflammatory_nails,blister,red_sore_around_nose,yellow_crust_ooze,prognosis
+"""
 
-PATIENTS = [
+
+def clean_symptom_display(original: str) -> str:
+    """Display only: underscores to spaces, collapse spaces, capitalise the first letter."""
+    text = original.replace("_", " ")
+    text = " ".join(text.split())
+    return text[:1].upper() + text[1:]
+
+
+def symptom_original_names() -> List[str]:
+    """Header names in order, outer spaces removed, 'prognosis' excluded, duplicates removed (first kept)."""
+    raw = [part.strip() for part in SYMPTOM_HEADER.replace("\n", ",").split(",")]
+    names = [name for name in raw if name and name.lower() != "prognosis"]
+    return list(dict.fromkeys(names))
+
+
+SYMPTOM_NAMES: List[str] = symptom_original_names()
+SYMPTOM_NAME_SET = set(SYMPTOM_NAMES)
+
+
+# ---------------------------------------------------------------------------
+# Static demo data
+# ---------------------------------------------------------------------------
+
+
+PATIENTS: List[Dict[str, Any]] = [
     {
-        "first_name": "Liam",
+        "mrn": LIAM_MRN,
+        "first": "liam",
         "full_name": "Liam Anderson",
         "phone": "5559021101",
-        "mrn": "MRN-2025-0001",
-        "email": "liam.anderson@example.com",
-        "dob": date(1976, 4, 12),
+        "dob": "1976-04-12",
         "gender": "Male",
         "blood_group": "O+",
-        "allergies": "Penicillin",
-        "emergency_contact": "Anna Anderson (5559021199)",
-        "base_bp": (142, 90),
-        "base_hr": 78,
-        "base_spo2": 97,
-        "base_temp": 98.4,
-        "base_sugar": 102,
+        "allergies": ["Penicillin"],
+        "attendant_name": "Anna Anderson",
+        "attendant_relation": "Spouse",
+        "attendant_phone": "5559031101",
     },
     {
-        "first_name": "Maya",
+        "mrn": MAYA_MRN,
+        "first": "maya",
         "full_name": "Maya Patel",
         "phone": "5559021202",
-        "mrn": "MRN-2025-0002",
-        "email": "maya.patel@example.com",
-        "dob": date(1990, 9, 3),
+        "dob": "1990-09-03",
         "gender": "Female",
         "blood_group": "A+",
-        "allergies": "None",
-        "emergency_contact": "Raj Patel (5559021299)",
-        "base_bp": (128, 82),
-        "base_hr": 84,
-        "base_spo2": 98,
-        "base_temp": 98.6,
-        "base_sugar": 164,
+        "allergies": [],
+        "attendant_name": "Raj Patel",
+        "attendant_relation": "Brother",
+        "attendant_phone": "5559031202",
     },
     {
-        "first_name": "Omar",
+        "mrn": OMAR_MRN,
+        "first": "omar",
         "full_name": "Omar Khan",
         "phone": "5559021303",
-        "mrn": "MRN-2025-0003",
-        "email": "omar.khan@example.com",
-        "dob": date(1978, 1, 22),
+        "dob": "1978-01-22",
         "gender": "Male",
         "blood_group": "B+",
-        "allergies": "Dust, pollen",
-        "emergency_contact": "Sara Khan (5559021399)",
-        "base_bp": (124, 80),
-        "base_hr": 96,
-        "base_spo2": 93,
-        "base_temp": 99.1,
-        "base_sugar": 110,
+        "allergies": ["Dust", "Pollen"],
+        "attendant_name": "Fatima Khan",
+        "attendant_relation": "Wife",
+        "attendant_phone": "5559031303",
     },
 ]
 
-LIAM, MAYA, OMAR = PATIENTS
+
+TOKENS: List[Dict[str, Any]] = [
+    {
+        "id": "tok-tk-101",
+        "token_number": "TK-101",
+        "mrn": LIAM_MRN,
+        "status": "COMPLETED",
+        "issued": "09:00 AM",
+        "estimated": "09:10 AM",
+        "minutes_ago": 180,
+    },
+    {
+        "id": "tok-tk-102",
+        "token_number": "TK-102",
+        "mrn": OMAR_MRN,
+        "status": "COMPLETED",
+        "issued": "09:20 AM",
+        "estimated": "09:30 AM",
+        "minutes_ago": 120,
+    },
+    {
+        "id": "tok-tk-103",
+        "token_number": "TK-103",
+        "mrn": MAYA_MRN,
+        "status": "WAITING",
+        "issued": "09:40 AM",
+        "estimated": "10:00 AM",
+        "minutes_ago": 60,
+    },
+]
+
+
+# (ward name, bed number, bed type, daily rate)
+BEDS: List[tuple] = [
+    ("General Ward A", "GW-101", "General Bed", 1500.0),
+    ("General Ward A", "GW-102", "General Bed", 1500.0),
+    ("General Ward A", "GW-103", "General Bed", 1500.0),
+    ("General Ward B", "GW-104", "General Bed", 1500.0),
+    ("Intensive Care Unit", "ICU-201", "Critical Care Bed", 8500.0),
+    ("Intensive Care Unit", "ICU-202", "Critical Care Bed", 8500.0),
+    ("Intensive Care Unit", "ICU-203", "Critical Care Bed", 8500.0),
+    ("Semi-Private Wing", "SP-301", "Semi-Private Bed", 3200.0),
+    ("Semi-Private Wing", "SP-302", "Semi-Private Bed", 3200.0),
+    ("Private Suite Ward", "PV-401", "Deluxe Electric", 5500.0),
+    ("Private Suite Ward", "PV-402", "Deluxe Electric", 5500.0),
+    ("Emergency Ward", "ER-001", "Emergency Stretcher", 4000.0),
+]
+OCCUPIED_BED_NUMBER = "GW-101"
+
+
+# (item type, item name, unit, unit price). Test names match the approved master list exactly.
+PRICE_LIST: List[tuple] = [
+    ("MEDICINE", "Paracetamol 500 mg", "per tablet", 2.0),
+    ("MEDICINE", "Aspirin 81 mg", "per tablet", 3.0),
+    ("MEDICINE", "Amoxicillin 500 mg", "per capsule", 6.0),
+    ("MEDICINE", "Amlodipine 5 mg", "per tablet", 8.0),
+    ("MEDICINE", "Atorvastatin 40 mg", "per tablet", 12.0),
+    ("IV_FLUID", "Normal Saline 0.9% 500 ml", "per bottle", 90.0),
+    ("IV_FLUID", "Ringer Lactate 500 ml", "per bottle", 95.0),
+    ("IV_FLUID", "Dextrose 5% 500 ml", "per bottle", 85.0),
+    ("INJECTION", "Pantoprazole 40 mg IV", "per dose", 75.0),
+    ("INJECTION", "Ceftriaxone 1 g IV/IM", "per dose", 120.0),
+    ("TEST", "Urine Routine & Microscopy (R/M)", "per test", 120.0),
+    ("TEST", "Fasting Blood Sugar", "per test", 80.0),
+    ("TEST", "ECG", "per test", 250.0),
+    ("TEST", "Complete Blood Count (CBC)", "per test", 350.0),
+    ("TEST", "Chest X-ray", "per test", 400.0),
+    ("TEST", "Kidney Function (Creatinine, Urea)", "per test", 500.0),
+    ("TEST", "Liver Function Test (LFT)", "per test", 550.0),
+    ("TEST", "Thyroid Profile (TSH)", "per test", 450.0),
+    ("TEST", "Urine Culture & Sensitivity (C/S)", "per test", 450.0),
+    ("TEST", "HbA1c", "per test", 600.0),
+    ("TEST", "Lipid Profile", "per test", 700.0),
+    ("TEST", "Dengue NS1 Antigen", "per test", 900.0),
+    ("TEST", "Abdominal Ultrasound", "per test", 1200.0),
+]
+
+
+LIAM_MEDICINES: List[Dict[str, Any]] = [
+    {
+        "id": "rx-seed-0001",
+        "name": "Amlodipine 5 mg",
+        "dosage": "5 mg",
+        "frequency": "Once Daily (OD)",
+        "duration_days": 30,
+    },
+    {
+        "id": "rx-seed-0002",
+        "name": "Atorvastatin 20 mg",
+        "dosage": "20 mg",
+        "frequency": "Once Daily (OD)",
+        "duration_days": 30,
+    },
+]
+
+
+LIAM_SYMPTOMS: List[str] = ["headache", "swollen_legs"]
+OMAR_SYMPTOMS: List[str] = ["breathlessness", "cough", "mucoid_sputum"]
 
 
 # ---------------------------------------------------------------------------
-# Seeding
+# Builders
 # ---------------------------------------------------------------------------
-async def seed_data(session) -> None:
-    now = utc_now()
 
-    # 1) Staff
-    logger.info("Seeding staff...")
-    staff = {}
-    for s in STAFF:
-        user = User(
-            staff_or_mrn_id=s["staff_or_mrn_id"],
-            role=s["role"],
-            username=s["username"],
-            password_hash=hash_password(s["password"]),
-            full_name=s["full_name"],
-            email=s["email"],
-            phone=s["phone"],
-            department=s["department"],
-            chamber=s["chamber"],
-            opd_fee=s["opd_fee"],
-            is_on_duty=s["is_on_duty"],
-            is_active=True,
-            must_change_password=False,
-            created_at=now,
-        )
-        session.add(user)
-        staff[s["username"]] = user
-    await session.flush()  # ids are needed below
 
-    doctor = staff["doctor"]
-    superadmin = staff["superadmin"]
-
-    # 2) Beds
-    logger.info("Seeding hospital beds...")
-    for ward, bed_number, bed_type, rate in BEDS:
-        occupant = OCCUPIED_BEDS.get(bed_number)
-        session.add(
-            HospitalBed(
-                ward_name=ward,
-                bed_number=bed_number,
-                bed_type=bed_type,
-                status="OCCUPIED" if occupant else "AVAILABLE",
-                current_patient_mrn=occupant[0] if occupant else None,
-                current_patient_name=occupant[1] if occupant else None,
-                daily_rate=rate,
-            )
-        )
-
-    # 3) Patients: login accounts first, then profiles
-    logger.info("Seeding patients...")
-    patient_users = {}
-    for p in PATIENTS:
-        user = User(
-            staff_or_mrn_id=p["mrn"],
-            role="patient",
-            username=login_username(p["first_name"], p["phone"]),
-            password_hash=hash_password(login_password(p["first_name"])),
-            full_name=p["full_name"],
-            email=p["email"],
-            phone=p["phone"],
-            department="Patient",
-            chamber="N/A",
-            opd_fee=0.0,
-            is_on_duty=False,
-            is_active=True,
-            must_change_password=False,
-            created_at=now,
-        )
-        session.add(user)
-        patient_users[p["mrn"]] = user
-    await session.flush()
-
-    for p in PATIENTS:
-        session.add(
-            PatientProfile(
-                mrn=p["mrn"],
-                user_id=patient_users[p["mrn"]].id,
-                full_name=p["full_name"],
-                phone=p["phone"],
-                dob=p["dob"],
-                gender=p["gender"],
-                blood_group=p["blood_group"],
-                allergies=p["allergies"],
-                emergency_contact=p["emergency_contact"],
-                created_at=now,
-            )
-        )
-    await session.flush()
-
-    # 4) Seven days of vitals per patient
-    logger.info("Seeding 7-day vitals history...")
-    for p in PATIENTS:
-        sys_base, dia_base = p["base_bp"]
-        for days_ago in range(6, -1, -1):
-            recorded = now - timedelta(days=days_ago, hours=random.randint(0, 2))
-            session.add(
-                PatientVital(
-                    mrn=p["mrn"],
-                    systolic=sys_base + random.randint(-6, 6),
-                    diastolic=dia_base + random.randint(-4, 4),
-                    heart_rate=p["base_hr"] + random.randint(-5, 5),
-                    spo2=min(100, p["base_spo2"] + random.randint(-1, 1)),
-                    blood_sugar=p["base_sugar"] + random.randint(-8, 8),
-                    temperature=round(p["base_temp"] + random.uniform(-0.3, 0.3), 1),
-                    notes="Routine daily check",
-                    recorded_at=recorded,
-                )
-            )
-
-    # 5) Liam's encounter and prescriptions
-    logger.info("Seeding clinical encounter and prescriptions...")
-    encounter = ClinicalEncounter(
-        mrn=LIAM["mrn"],
-        last_doctor_name=doctor.full_name,
-        specialty="Internal Medicine & Cardiology",
-        visit_date=now - timedelta(days=3),
-        facility="Nobi Care Pro Main Campus",
-        vitals={
-            "systolic": 142,
-            "diastolic": 90,
-            "heart_rate": 78,
-            "spo2": 97,
-            "temperature": 98.4,
-            "blood_sugar": 102,
-        },
-        primary_diagnosis="Essential hypertension (I10)",
-        secondary_diagnosis="Hyperlipidemia (E78.5)",
-        clinical_remarks="Blood pressure above target. Continue medication, "
-                         "low-sodium diet, follow up in 4 weeks.",
-        prescriptions=[
-            "Amlodipine 5 mg, once daily, morning",
-            "Atorvastatin 10 mg, once daily, night",
-        ],
-        created_at=now,
-    )
-    session.add(encounter)
-    await session.flush()  # encounter.id is needed for prescriptions
-
-    session.add_all(
-        [
-            Prescription(
-                mrn=LIAM["mrn"],
-                encounter_id=encounter.id,
-                medication_name="Amlodipine",
-                dosage="5 mg",
-                frequency="Once daily",
-                meal="Morning",
-                instructions="Take with or without food. Do not skip doses.",
-                prescribed_by=doctor.full_name,
-                status="ACTIVE",
-                taken_today=True,
-                adherence_score=85,
-                created_at=now,
-            ),
-            Prescription(
-                mrn=LIAM["mrn"],
-                encounter_id=encounter.id,
-                medication_name="Atorvastatin",
-                dosage="10 mg",
-                frequency="Once daily",
-                meal="Night",
-                instructions="Take at bedtime.",
-                prescribed_by=doctor.full_name,
-                status="ACTIVE",
-                taken_today=False,
-                adherence_score=90,
-                created_at=now,
-            ),
-        ]
-    )
-
-    # 6) OPD queue (all with Dr. Sarah Jenkins)
-    logger.info("Seeding OPD queue...")
-    queue_rows = [
-        (1, LIAM, "COMPLETED", "ESI-5"),
-        (2, OMAR, "IN_CONSULTATION", "ESI-3"),
-        (3, MAYA, "WAITING", "ESI-4"),
-    ]
-    for token, patient, status, priority in queue_rows:
-        issued = now - timedelta(minutes=(4 - token) * 15)
-        session.add(
-            OpdQueue(
-                token_number=token,
-                patient_name=patient["full_name"],
-                mrn=patient["mrn"],
-                doctor_name=doctor.full_name,
-                department=doctor.department,
-                chamber=doctor.chamber,
-                fee=50.0,
-                status=status,
-                priority=priority,
-                token_issued_at=issued,
-                estimated_time=issued + timedelta(minutes=30),
-                created_at=now,
-            )
-        )
-
-    # 7) Omar's admission
-    logger.info("Seeding inpatient admission...")
-    session.add(
-        InpatientAdmission(
-            mrn=OMAR["mrn"],
-            ward="General Ward A",
-            bed_number="GW-101",
-            attending_physician=doctor.full_name,
-            admitted_at=now - timedelta(days=2),
-            discharged_at=None,
-            recovery_status="Stable",
-            diagnosis="Asthma exacerbation (J45.901)",
-            is_active=True,
-        )
-    )
-
-    # 8) Maya's lab report
-    logger.info("Seeding lab report...")
-    session.add(
-        LabReport(
-            mrn=MAYA["mrn"],
-            patient_name=MAYA["full_name"],
-            test_name="HbA1c",
-            collection_date=(now - timedelta(days=4)).date(),
-            file_path="/uploads/labs/maya_hba1c.pdf",
-            status="COMPLETED",
-            biomarkers={"HbA1c": 8.2},
-            ai_summary="HbA1c 8.2% is above the 4.0-5.6% reference range, "
-                       "consistent with poorly controlled diabetes.",
-            has_critical=False,
-            created_at=now,
-        )
-    )
-
-    # 9) Financial ledger (total $450)
-    logger.info("Seeding financial ledger...")
-    ledger_rows = [
-        (LIAM, 50.0, "CASH"),
-        (OMAR, 50.0, "CARD"),
-        (MAYA, 50.0, "CASH"),
-        (OMAR, 300.0, "CARD"),  # admission deposit
-    ]
-    for patient, amount, method in ledger_rows:
-        session.add(
-            FinancialLedger(
-                mrn=patient["mrn"],
-                patient_name=patient["full_name"],
-                transaction_type="INCOME",
-                amount=amount,
-                payment_method=method,
-                status="PAID",
-                created_at=now,
-            )
-        )
-
-    # 10) Audit entry
-    logger.info("Seeding audit log...")
-    session.add(
-        AuditLog(
-            actor_id=str(superadmin.id),
+def build_staff() -> List[User]:
+    return [
+        User(
+            staff_or_mrn_id="SEC-990184",
             role="super_admin",
-            action="SEED_DATABASE",
-            ip_address="127.0.0.1",
-            timestamp=now,
+            username="superadmin",
+            password_hash=get_password_hash("super123"),
+            full_name="Super Administrator",
+            is_active=True,
+            must_change_password=False,
+        ),
+        User(
+            staff_or_mrn_id="ADM-001948",
+            role="admin",
+            username="admin",
+            password_hash=get_password_hash("admin123"),
+            full_name="Hospital Administrator",
+            is_active=True,
+            must_change_password=False,
+        ),
+        User(
+            staff_or_mrn_id="DOC-482910",
+            role="doctor",
+            username="doctor",
+            password_hash=get_password_hash("doctor123"),
+            full_name=DOCTOR_NAME,
+            email="sarah.jenkins@nobicare.local",
+            phone="5550000003",
+            department=DOCTOR_DEPARTMENT,
+            chamber="Room 302",
+            opd_fee=OPD_FEE,
+            is_on_duty=True,
+            is_active=True,
+            must_change_password=False,
+        ),
+        User(
+            staff_or_mrn_id="REC-104288",
+            role="receptionist",
+            username="receptionist",
+            password_hash=get_password_hash("reception123"),
+            full_name="Maria Chen",
+            is_active=True,
+            must_change_password=False,
+        ),
+    ]
+
+
+def build_disease_master() -> List[DiseaseMaster]:
+    return [
+        DiseaseMaster(
+            original_name=original,
+            display_name=display,
+            precaution_1=p1,
+            precaution_2=p2,
+            precaution_3=p3,
+            precaution_4=p4,
+            icd10_code=code,
+            is_active=True,
         )
-    )
+        for original, display, p1, p2, p3, p4, code in DISEASES
+    ]
 
 
-async def run_seed() -> None:
-    logger.info("Initializing database schema...")
+def build_symptom_master() -> List[SymptomMaster]:
+    return [
+        SymptomMaster(
+            original_name=name,
+            display_name=clean_symptom_display(name),
+            is_active=True,
+        )
+        for name in SYMPTOM_NAMES
+    ]
+
+
+def patient_username(p: Dict[str, Any]) -> str:
+    return f"{p['first']}{p['phone'][-4:]}"
+
+
+def patient_password(p: Dict[str, Any]) -> str:
+    return f"{p['first']}@123"
+
+
+def build_vitals(
+    mrn: str,
+    systolic: int,
+    diastolic: int,
+    heart_rate: int,
+    spo2: int,
+    blood_sugar: float,
+    temperature: float,
+    admission_id: Optional[str] = None,
+) -> List[PatientVital]:
+    """
+    Seven readings, oldest first. Small deterministic variation.
+    - BP, pulse and temperature are recorded on every reading.
+    - SpO2 is recorded on every reading.
+    - Blood sugar is recorded on every other reading only (rows 1, 3 and 5).
+      Other rows keep it empty. Unmeasured values are never filled with defaults.
+    - The latest reading carries the note "Routine check". If admission_id is given,
+      the latest reading is a ward reading linked to that admission.
+    """
+    rows: List[PatientVital] = []
+    for i in range(7):
+        is_latest = i == 6
+        has_sugar = i % 2 == 1
+        if is_latest and admission_id:
+            recorded_at = hours_ago(1)
+        else:
+            recorded_at = days_ago(6 - i)
+        rows.append(
+            PatientVital(
+                mrn=mrn,
+                admission_id=admission_id if is_latest else None,
+                systolic=systolic + (i % 3) - 1,
+                diastolic=diastolic + (i % 2),
+                heart_rate=heart_rate + (i % 4) - 1,
+                spo2=spo2,
+                blood_sugar=round(blood_sugar + i, 1) if has_sugar else None,
+                blood_sugar_type=("FASTING" if i == 1 else "RANDOM") if has_sugar else None,
+                temperature=temperature,
+                recorded_by=DOCTOR_NAME,
+                notes="Routine check" if is_latest else None,
+                recorded_at=recorded_at,
+            )
+        )
+    return rows
+
+
+def encounter_medicine_json(item: Dict[str, Any]) -> Dict[str, Any]:
+    """Same shape as ClinicalEncounter.prescriptions rows written by clinical.py."""
+    return {
+        "name": item["name"],
+        "medication_name": item["name"],
+        "dosage": item["dosage"],
+        "frequency": item["frequency"],
+        "meal": "After Food",
+        "instructions": "Take orally for 30 days",
+        "duration_days": item["duration_days"],
+        "item_type": "MEDICINE",
+        "route": None,
+        "prescribed_by": DOCTOR_NAME,
+    }
+
+
+def check_symptoms_in_master(symptoms: List[str]) -> None:
+    unknown = [s for s in symptoms if s not in SYMPTOM_NAME_SET]
+    if unknown:
+        raise RuntimeError(f"Seed symptoms not in the symptom master: {unknown}")
+
+
+# ---------------------------------------------------------------------------
+# Seed
+# ---------------------------------------------------------------------------
+
+
+async def reset_schema() -> None:
     async with engine.begin() as conn:
         await conn.run_sync(Base.metadata.drop_all)
         await conn.run_sync(Base.metadata.create_all)
-
-    SessionLocal = async_sessionmaker(engine, expire_on_commit=False)
-    try:
-        async with SessionLocal() as session:
-            try:
-                await seed_data(session)
-                await session.commit()
-            except Exception:
-                await session.rollback()
-                logger.exception("Seeding failed. Nothing was saved.")
-                raise
-
-        logger.info("Seeding complete.")
-        print_summary()
-    finally:
-        await engine.dispose()
+    print("Schema dropped and recreated.")
 
 
-def print_summary() -> None:
-    print("\n" + "=" * 60)
-    print("SEED COMPLETE")
-    print("=" * 60)
-    print("Staff logins:")
-    for s in STAFF:
-        print(f"  {s['role']:<13} {s['username']:<14} / {s['password']}")
-    print("\nPatient logins:")
-    for p in PATIENTS:
-        username = login_username(p["first_name"], p["phone"])
-        password = login_password(p["first_name"])
-        print(f"  {p['full_name']:<15} {username:<12} / {password:<12} phone {p['phone']}")
-    print("\nReceptionist test: search 5559021101 -> Liam Anderson")
-    print("=" * 60)
+async def seed() -> None:
+    await reset_schema()
+
+    check_symptoms_in_master(LIAM_SYMPTOMS)
+    check_symptoms_in_master(OMAR_SYMPTOMS)
+
+    async with AsyncSessionLocal() as db:
+        # 1. Staff and patient accounts -------------------------------------
+        db.add_all(build_staff())
+
+        patient_users: Dict[str, User] = {}
+        for p in PATIENTS:
+            user = User(
+                staff_or_mrn_id=p["mrn"],
+                role="patient",
+                username=patient_username(p),
+                password_hash=get_password_hash(patient_password(p)),
+                full_name=p["full_name"],
+                phone=p["phone"],
+                is_active=True,
+                must_change_password=False,
+            )
+            db.add(user)
+            patient_users[p["mrn"]] = user
+        await db.flush()
+
+        for p in PATIENTS:
+            db.add(
+                PatientProfile(
+                    mrn=p["mrn"],
+                    user_id=patient_users[p["mrn"]].id,
+                    full_name=p["full_name"],
+                    phone=p["phone"],
+                    dob=p["dob"],
+                    gender=p["gender"],
+                    blood_group=p["blood_group"],
+                    allergies=p["allergies"],
+                    emergency_contact=None,
+                    attendant_name=p["attendant_name"],
+                    attendant_relation=p["attendant_relation"],
+                    attendant_phone=p["attendant_phone"],
+                    no_prior_visits=False,
+                )
+            )
+
+        # 1b. Symptom checker masters ---------------------------------------
+        db.add_all(build_disease_master())
+        db.add_all(build_symptom_master())
+
+        # 2. OPD tokens -----------------------------------------------------
+        patient_names = {p["mrn"]: p["full_name"] for p in PATIENTS}
+        for t in TOKENS:
+            db.add(
+                OpdQueue(
+                    id=t["id"],
+                    token_number=t["token_number"],
+                    patient_name=patient_names[t["mrn"]],
+                    mrn=t["mrn"],
+                    doctor_name=DOCTOR_NAME,
+                    department=DOCTOR_DEPARTMENT,
+                    chamber="Room 302",
+                    fee=OPD_FEE,
+                    status=t["status"],
+                    priority="Routine",
+                    token_issued_at=t["issued"],
+                    estimated_time=t["estimated"],
+                    created_at=minutes_ago(t["minutes_ago"]),
+                )
+            )
+
+        # 3. Beds -----------------------------------------------------------
+        for ward, bed_number, bed_type, rate in BEDS:
+            is_occupied = bed_number == OCCUPIED_BED_NUMBER
+            db.add(
+                HospitalBed(
+                    id=f"bed-{bed_number.lower()}",
+                    ward_name=ward,
+                    bed_number=bed_number,
+                    bed_type=bed_type,
+                    status="OCCUPIED" if is_occupied else "VACANT",
+                    current_patient_mrn=OMAR_MRN if is_occupied else None,
+                    current_patient_name="Omar Khan" if is_occupied else None,
+                    daily_rate=rate,
+                )
+            )
+        await db.flush()
+
+        # 4. Omar's admission (closes TK-102) -------------------------------
+        admitted_at = hours_ago(2)
+        db.add(
+            InpatientAdmission(
+                id=ADMISSION_ID,
+                mrn=OMAR_MRN,
+                bed_id="bed-gw-101",
+                opd_token_id="tok-tk-102",
+                ward="General Ward A",
+                bed_number=OCCUPIED_BED_NUMBER,
+                attending_physician=DOCTOR_NAME,
+                admitted_at=admitted_at,
+                discharged_at=None,
+                recovery_status="Stable",
+                diagnosis="Bronchial asthma (J45.9)",
+                is_active=True,
+                bed_daily_rate=1500.0,  # GW-101 daily rate, copied at admission
+            )
+        )
+        await db.flush()
+
+        # 5. Consultations and medicines -----------------------------------
+        liam_encounter = ClinicalEncounter(
+            mrn=LIAM_MRN,
+            opd_token_id="tok-tk-101",
+            admission_id=None,
+            last_doctor_name=DOCTOR_NAME,
+            specialty=DOCTOR_DEPARTMENT,
+            visit_date=day_string(3),
+            facility=MAIN_FACILITY,
+            visit_source="HOSPITAL",
+            vitals={"systolic": 138, "diastolic": 88, "heart_rate": 76, "spo2": 98, "temperature": 98.6},
+            subjective="Intermittent mild headache. Occasional ankle swelling in the evening. Taking medicines most days.",
+            objective="BP 138/88 mmHg, pulse 76 bpm regular, SpO2 98% on room air. Chest clear. No pedal edema.",
+            assessment="Essential hypertension, reasonably controlled. Hyperlipidemia on statin therapy.",
+            plan="Continue amlodipine and atorvastatin. Low-salt diet. Review in one month with lipid profile.",
+            primary_diagnosis="Hypertension (I10)",
+            secondary_diagnosis=None,
+            clinical_remarks="Routine follow-up.",
+            prescriptions=[encounter_medicine_json(item) for item in LIAM_MEDICINES],
+            symptoms=list(LIAM_SYMPTOMS),
+            created_at=days_ago(3),
+        )
+        omar_encounter = ClinicalEncounter(
+            mrn=OMAR_MRN,
+            opd_token_id="tok-tk-102",
+            admission_id=ADMISSION_ID,
+            last_doctor_name=DOCTOR_NAME,
+            specialty=DOCTOR_DEPARTMENT,
+            visit_date=date.today().isoformat(),
+            facility=MAIN_FACILITY,
+            visit_source="HOSPITAL",
+            vitals={"systolic": 124, "diastolic": 82, "heart_rate": 92, "spo2": 93, "temperature": 99.1},
+            subjective="Breathlessness and wheeze since last night. Cough with scant sputum.",
+            objective="Bilateral wheeze on auscultation. SpO2 93% on room air. Respiratory rate 24/min.",
+            assessment="Acute asthma exacerbation requiring inpatient monitoring.",
+            plan="Admit to general ward. IV fluids, IV antibiotic, regular monitoring. Reassess after 24 hours.",
+            primary_diagnosis="Bronchial asthma (J45.9)",
+            secondary_diagnosis=None,
+            clinical_remarks="Admitted from OPD.",
+            prescriptions=[],
+            symptoms=list(OMAR_SYMPTOMS),
+            created_at=hours_ago(2),
+        )
+        db.add_all([liam_encounter, omar_encounter])
+        await db.flush()
+
+        for item in LIAM_MEDICINES:
+            db.add(
+                Prescription(
+                    id=item["id"],
+                    mrn=LIAM_MRN,
+                    encounter_id=liam_encounter.id,
+                    item_type="MEDICINE",
+                    medication_name=item["name"],
+                    dosage=item["dosage"],
+                    route=None,
+                    frequency=item["frequency"],
+                    meal="After Food",
+                    instructions="Take orally for 30 days",
+                    prescribed_by=DOCTOR_NAME,
+                    status="active",
+                    taken_today=False,
+                    adherence_score=100,
+                )
+            )
+
+        # 6. Vitals (seven readings each, 21 rows) ---------------------------
+        db.add_all(build_vitals(LIAM_MRN, 138, 88, 76, 98, 102.0, 98.6))
+        db.add_all(build_vitals(MAYA_MRN, 118, 76, 82, 99, 142.0, 98.4))
+        db.add_all(build_vitals(OMAR_MRN, 124, 82, 92, 93, 96.0, 99.1, admission_id=ADMISSION_ID))
+
+        # 7. Lab reports ----------------------------------------------------
+        db.add(
+            LabReport(
+                id="lab-seed-liam-ua",
+                mrn=LIAM_MRN,
+                admission_id=None,
+                patient_name="Liam Anderson",
+                test_name="Urine Routine & Microscopy (R/M)",
+                collection_date=day_string(10),
+                file_path="",
+                status="COMPLETED",
+                biomarkers=[
+                    {"name": "Glucose", "value": "Negative", "unit": "", "reference": "Negative", "flag": "NORMAL"},
+                    {"name": "Protein", "value": "Trace", "unit": "", "reference": "Negative", "flag": "LOW"},
+                ],
+                ai_summary=None,
+                has_critical=False,
+            )
+        )
+        db.add(
+            LabReport(
+                id="lab-seed-maya-hba1c",
+                mrn=MAYA_MRN,
+                admission_id=None,
+                patient_name="Maya Patel",
+                test_name="HbA1c",
+                collection_date=day_string(5),
+                file_path="",
+                status="COMPLETED",
+                biomarkers=[
+                    {"name": "HbA1c", "value": 8.2, "unit": "%", "reference": "4.0 - 5.6", "flag": "HIGH"},
+                ],
+                ai_summary=None,
+                has_critical=False,
+            )
+        )
+        db.add(
+            LabReport(
+                id="lab-seed-omar-cbc",
+                mrn=OMAR_MRN,
+                admission_id=None,
+                patient_name="Omar Khan",
+                test_name="Complete Blood Count (CBC)",
+                collection_date=day_string(2),
+                file_path="",
+                status="COMPLETED",
+                biomarkers=[
+                    {"name": "WBC", "value": 13.8, "unit": "x10^3/uL", "reference": "4.0 - 11.0", "flag": "HIGH"},
+                    {"name": "Eosinophils", "value": 9, "unit": "%", "reference": "1 - 6", "flag": "HIGH"},
+                ],
+                ai_summary=None,
+                has_critical=False,
+            )
+        )
+        # Pending lab order created by Omar's Chest X-ray (order below links to it).
+        db.add(
+            LabReport(
+                id="lab-seed-omar-cxr",
+                mrn=OMAR_MRN,
+                admission_id=ADMISSION_ID,
+                patient_name="Omar Khan",
+                test_name="Chest X-ray",
+                collection_date=date.today().isoformat(),
+                file_path="",
+                status="ORDERED",
+                biomarkers=[],
+                ai_summary=None,
+                has_critical=False,
+            )
+        )
+        await db.flush()
+
+        # 8. Price list -----------------------------------------------------
+        for item_type, item_name, unit, unit_price in PRICE_LIST:
+            db.add(
+                PriceItem(
+                    item_type=item_type,
+                    item_name=item_name,
+                    unit=unit,
+                    unit_price=unit_price,
+                    is_active=True,
+                    updated_at=utc_now_naive(),
+                )
+            )
+        await db.flush()
+
+        # 9. Omar's four sample orders (order lines total 840) --------------
+        ordered_at = hours_ago(2)
+        db.add_all(
+            [
+                AdmissionOrder(
+                    id="ord-seed-0001",
+                    admission_id=ADMISSION_ID,
+                    mrn=OMAR_MRN,
+                    order_type="IV_FLUID",
+                    item_name="Normal Saline 0.9% 500 ml",
+                    dose="500 ml",
+                    route=None,
+                    frequency="As ordered",
+                    duration_days=None,
+                    instructions=None,
+                    quantity=2,
+                    unit_price=90.0,
+                    total_amount=180.0,
+                    status="ACTIVE",
+                    ordered_by=DOCTOR_NAME,
+                    ordered_at=ordered_at,
+                ),
+                AdmissionOrder(
+                    id="ord-seed-0002",
+                    admission_id=ADMISSION_ID,
+                    mrn=OMAR_MRN,
+                    order_type="INJECTION",
+                    item_name="Ceftriaxone 1 g IV/IM",
+                    dose="1 g",
+                    route="IV",
+                    frequency="Twice Daily (BD)",
+                    duration_days=1,
+                    instructions=None,
+                    quantity=2,
+                    unit_price=120.0,
+                    total_amount=240.0,
+                    status="ACTIVE",
+                    ordered_by=DOCTOR_NAME,
+                    ordered_at=ordered_at,
+                ),
+                AdmissionOrder(
+                    id="ord-seed-0003",
+                    admission_id=ADMISSION_ID,
+                    mrn=OMAR_MRN,
+                    order_type="MEDICINE",
+                    item_name="Paracetamol 500 mg",
+                    dose="1 tablet",
+                    route=None,
+                    frequency="Thrice Daily (TDS)",
+                    duration_days=3,
+                    instructions=None,
+                    quantity=10,
+                    unit_price=2.0,
+                    total_amount=20.0,
+                    status="ACTIVE",
+                    ordered_by=DOCTOR_NAME,
+                    ordered_at=ordered_at,
+                ),
+                AdmissionOrder(
+                    id="ord-seed-0004",
+                    admission_id=ADMISSION_ID,
+                    mrn=OMAR_MRN,
+                    order_type="TEST",
+                    item_name="Chest X-ray",
+                    dose=None,
+                    route=None,
+                    frequency=None,
+                    duration_days=None,
+                    instructions=None,
+                    quantity=1,
+                    unit_price=400.0,
+                    total_amount=400.0,
+                    status="ACTIVE",
+                    ordered_by=DOCTOR_NAME,
+                    ordered_at=ordered_at,
+                    lab_report_id="lab-seed-omar-cxr",
+                ),
+            ]
+        )
+
+        # 10. Ledger: three OPD fees and Omar's admission deposit (total 26,500)
+        db.add_all(
+            [
+                FinancialLedger(
+                    id="LED-SEED-0001",
+                    mrn=LIAM_MRN,
+                    admission_id=None,
+                    patient_name="Liam Anderson",
+                    transaction_type=OPD_FEE_LABEL,
+                    amount=OPD_FEE,
+                    payment_method="CASH",
+                    status="PAID",
+                    created_at=hours_ago(3),
+                ),
+                FinancialLedger(
+                    id="LED-SEED-0002",
+                    mrn=OMAR_MRN,
+                    admission_id=None,
+                    patient_name="Omar Khan",
+                    transaction_type=OPD_FEE_LABEL,
+                    amount=OPD_FEE,
+                    payment_method="CARD",
+                    status="PAID",
+                    created_at=hours_ago(2),
+                ),
+                FinancialLedger(
+                    id="LED-SEED-0003",
+                    mrn=MAYA_MRN,
+                    admission_id=None,
+                    patient_name="Maya Patel",
+                    transaction_type=OPD_FEE_LABEL,
+                    amount=OPD_FEE,
+                    payment_method="CASH",
+                    status="PAID",
+                    created_at=hours_ago(1),
+                ),
+                FinancialLedger(
+                    id="LED-SEED-0004",
+                    mrn=OMAR_MRN,
+                    admission_id=ADMISSION_ID,
+                    patient_name="Omar Khan",
+                    transaction_type=ADMISSION_DEPOSIT_LABEL,
+                    amount=ADMISSION_DEPOSIT,
+                    payment_method="CARD",
+                    status="PAID",
+                    created_at=admitted_at,
+                ),
+            ]
+        )
+
+        # 11. Audit ---------------------------------------------------------
+        db.add(
+            AuditLog(
+                actor_id="SYSTEM",
+                role="system",
+                action="Demo database seeded",
+                ip_address="127.0.0.1",
+                timestamp=utc_now_naive(),
+            )
+        )
+
+        await db.commit()
+
+    await engine.dispose()
+
+    ledger_total = sum([OPD_FEE, OPD_FEE, OPD_FEE, ADMISSION_DEPOSIT])
+    coded = sum(1 for d in DISEASES if d[6])
+    print("Seed complete.")
+    print(
+        f"Staff: 4 | Patients: {len(PATIENTS)} | Tokens: {len(TOKENS)} | Beds: {len(BEDS)} | "
+        f"Price items: {len(PRICE_LIST)} | Orders: 4 | Ledger rows: 4 (total {ledger_total}) | "
+        f"Diseases: {len(DISEASES)} | Symptoms: {len(SYMPTOM_NAMES)}"
+    )
+    print(f"ICD-10 codes: {coded} of {len(DISEASES)} (Chronic cholestasis has none)")
 
 
 if __name__ == "__main__":
-    asyncio.run(run_seed())
+    asyncio.run(seed())

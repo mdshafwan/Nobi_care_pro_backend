@@ -1,7 +1,6 @@
 from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional
 
-
 from sqlalchemy import (
     JSON,
     Boolean,
@@ -16,7 +15,6 @@ from sqlalchemy import (
     text,
 )
 from sqlalchemy.orm import Mapped, mapped_column
-
 
 from app.core.database import Base
 
@@ -192,6 +190,24 @@ class Prescription(Base):
     created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow)
 
 
+class HospitalWard(Base):
+    """
+    A ward that holds beds. A ward with no beds can exist.
+    name is the label used on beds and on admissions. It is unique regardless of case.
+    Beds still store the ward name as text, so admissions keep their own copy of the ward name.
+    """
+
+    __tablename__ = "hospital_wards"
+
+    __table_args__ = (
+        Index("uq_hospital_wards_name_lower", text("lower(name)"), unique=True),
+    )
+
+    id: Mapped[str] = mapped_column(String(50), primary_key=True)
+    name: Mapped[str] = mapped_column(String(100))
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=utc_now_naive)
+
+
 class HospitalBed(Base):
     __tablename__ = "hospital_beds"
 
@@ -264,21 +280,73 @@ class LabReport(Base):
     created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow)
 
 
+class PaymentMethodMaster(Base):
+    """
+    Payment methods offered at the billing desk (Cash, Cheque, Card).
+    code is the stable key stored on ledger rows. label is what the desk sees.
+    requires_reference: the desk must enter a reference (cheque number, transaction ID) before saving.
+    reference_label: the name of that reference on screen.
+    """
+
+    __tablename__ = "payment_methods"
+
+    code: Mapped[str] = mapped_column(String(20), primary_key=True)
+    label: Mapped[str] = mapped_column(String(50))
+    requires_reference: Mapped[bool] = mapped_column(Boolean, default=False)
+    reference_label: Mapped[Optional[str]] = mapped_column(String(60), nullable=True)
+    is_active: Mapped[bool] = mapped_column(Boolean, default=True)
+    sort_order: Mapped[int] = mapped_column(Integer, default=0)
+
+
+class PaymentTypeMaster(Base):
+    """
+    Payment types under one payment method. Card can have many types
+    (Axis Debit Card, Indian Debit Card, ICICI Credit Card).
+    A method with no active types takes no type (Cash, Cheque).
+    """
+
+    __tablename__ = "payment_types"
+
+    __table_args__ = (
+        UniqueConstraint("method_code", "label", name="uq_payment_type_per_method"),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    method_code: Mapped[str] = mapped_column(String(20), ForeignKey("payment_methods.code"), index=True)
+    label: Mapped[str] = mapped_column(String(100))
+    is_active: Mapped[bool] = mapped_column(Boolean, default=True)
+    sort_order: Mapped[int] = mapped_column(Integer, default=0)
+
+
 class FinancialLedger(Base):
     __tablename__ = "financial_ledger"
 
     id: Mapped[str] = mapped_column(String(50), primary_key=True)
     mrn: Mapped[str] = mapped_column(String(50), index=True)
+    # Set on bill rows: admission deposits, settlements and refunds.
+    # OPD consultation fees leave this empty. They belong to a token, not an admission.
     admission_id: Mapped[Optional[str]] = mapped_column(
         String(50), ForeignKey("admissions.id"), nullable=True, index=True
+    )
+    # Set on OPD bill rows: the token the settlement belongs to.
+    opd_token_id: Mapped[Optional[str]] = mapped_column(
+        String(50), ForeignKey("opd_queue.id"), nullable=True, index=True
     )
     patient_name: Mapped[str] = mapped_column(String(150))
     transaction_type: Mapped[str] = mapped_column(String(100))
     amount: Mapped[float] = mapped_column(Float)
-    payment_method: Mapped[str] = mapped_column(String(50), default="Card / Copay")
-    # Card or UPI reference (for example a transaction id). Empty for cash.
+    # Payment method code from payment_methods (CASH, CHEQUE, CARD).
+    payment_method: Mapped[str] = mapped_column(String(50), default="CASH")
+    # Payment type name, copied from payment_types at settlement (for example "Axis Debit Card").
+    # Empty when the method has no types. A copy, so history stays the same if the master changes.
+    payment_type: Mapped[Optional[str]] = mapped_column(String(100), nullable=True)
+    # Reference for methods that require one (cheque number, transaction ID). Empty for cash.
     reference: Mapped[Optional[str]] = mapped_column(String(100), nullable=True)
     status: Mapped[str] = mapped_column(String(30), default="PAID")
+    # Reason for a manual income or expense entry. Empty for billing rows.
+    note: Mapped[Optional[str]] = mapped_column(String(255), nullable=True)
+    # Full name of the staff member who took the payment. Empty on rows saved before this column existed.
+    recorded_by: Mapped[Optional[str]] = mapped_column(String(150), nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow)
 
 

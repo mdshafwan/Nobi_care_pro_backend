@@ -10,6 +10,8 @@ from sqlalchemy import select, func, or_
 
 
 
+
+
 from app.core.database import get_db
 from app.core.security import (
     verify_password,
@@ -19,7 +21,7 @@ from app.core.security import (
     require_roles,
 )
 from app.core.websocket import ws_manager
-from app.models.domain import User, PatientProfile, OpdQueue, FinancialLedger, InpatientAdmission
+from app.models.domain import User, PatientProfile, OpdQueue, InpatientAdmission
 from app.schemas.api_schemas import (
     LoginRequest,
     TokenResponse,
@@ -29,9 +31,10 @@ from app.utils.helpers import (
     generate_mrn,
     generate_token_number,
     generate_queue_id,
-    generate_tx_id,
     get_current_time_str,
 )
+
+
 
 
 
@@ -45,8 +48,18 @@ router = APIRouter(prefix="/api/auth", tags=["Authentication & Front-Desk Intake
 
 
 
+
+
 # A token in one of these statuses is finished. Any other status counts as open.
 CLOSED_TOKEN_STATUSES = ["COMPLETED", "CANCELLED"]
+
+
+
+# Default consultation fee when the intake form does not send one.
+# The fee is owed after the consultation and collected at billing.
+DEFAULT_CONSULTATION_FEE = 500.0
+
+
 
 
 
@@ -55,6 +68,8 @@ CLOSED_TOKEN_STATUSES = ["COMPLETED", "CANCELLED"]
 # ---------------------------------------------------------------------------
 # Helpers
 # ---------------------------------------------------------------------------
+
+
 
 
 
@@ -76,6 +91,8 @@ def compute_age(dob_value: Optional[str]) -> Optional[int]:
 
 
 
+
+
 def allergies_to_text(allergies: Optional[List[str]]) -> str:
     """patients.allergies is a text column. Store the list as 'A, B' or 'None', matching the seed."""
     cleaned = [a.strip() for a in (allergies or []) if a and a.strip()]
@@ -86,10 +103,14 @@ def allergies_to_text(allergies: Optional[List[str]]) -> str:
 
 
 
+
+
 def normalise_email(value: Optional[str]) -> Optional[str]:
     """Trim and lowercase an optional email. Empty input becomes None."""
     cleaned = (value or "").strip().lower()
     return cleaned or None
+
+
 
 
 
@@ -113,6 +134,8 @@ async def find_open_token(db: AsyncSession, mrn: str) -> Optional[OpdQueue]:
 
 
 
+
+
 async def find_active_admission(db: AsyncSession, mrn: str) -> Optional[InpatientAdmission]:
     """Return the patient's current inpatient admission, if they are admitted now."""
     result = await db.execute(
@@ -128,12 +151,16 @@ async def find_active_admission(db: AsyncSession, mrn: str) -> Optional[Inpatien
 
 
 
+
+
 async def find_user_by_email(db: AsyncSession, email: str) -> Optional[User]:
     """Return any account (patient or staff) already using this email, compared case-insensitively."""
     result = await db.execute(
         select(User).where(func.lower(User.email) == email.lower())
     )
     return result.scalars().first()
+
+
 
 
 
@@ -163,11 +190,15 @@ async def login(
 
 
 
+
+
     if not clean_identifier:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail="Username or identifier is required.",
         )
+
+
 
 
 
@@ -195,12 +226,16 @@ async def login(
 
 
 
+
+
     if not user:
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="Invalid credentials. Please verify your identifier and password.",
             headers={"WWW-Authenticate": "Bearer"},
         )
+
+
 
 
 
@@ -220,12 +255,16 @@ async def login(
 
 
 
+
+
     if not is_valid:
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="Invalid credentials. Please verify your identifier and password.",
             headers={"WWW-Authenticate": "Bearer"},
         )
+
+
 
 
 
@@ -243,11 +282,15 @@ async def login(
 
 
 
+
+
     # Fetch associated Patient Profile if role is patient
     mrn_val: Optional[str] = None
     age_val: Optional[int] = None
     gender_val: Optional[str] = None
     blood_val: Optional[str] = None
+
+
 
 
 
@@ -268,6 +311,8 @@ async def login(
 
 
 
+
+
     token_data = {
         "sub": str(user.id),
         "username": user.username,
@@ -282,7 +327,11 @@ async def login(
 
 
 
+
+
     staff_or_mrn = user.staff_or_mrn_id or mrn_val or f"ID-{user.id}"
+
+
 
 
 
@@ -316,6 +365,8 @@ async def login(
 
 
 
+
+
 @router.get("/me")
 async def get_current_user_profile(
     current_user: User = Depends(get_current_user),
@@ -329,6 +380,8 @@ async def get_current_user_profile(
     gender_val: Optional[str] = None
     blood_val: Optional[str] = None
     allergies_val: Optional[Any] = None
+
+
 
 
 
@@ -350,7 +403,11 @@ async def get_current_user_profile(
 
 
 
+
+
     staff_or_mrn = current_user.staff_or_mrn_id or mrn_val or f"ID-{current_user.id}"
+
+
 
 
 
@@ -380,6 +437,8 @@ async def get_current_user_profile(
 
 
 
+
+
 @router.post("/intake", status_code=status.HTTP_201_CREATED)
 async def register_patient_intake(
     intake_data: PatientIntakeCreate,
@@ -399,11 +458,14 @@ async def register_patient_intake(
     3. Issues live OPD Queue token (new patients and returning patients)
        - Returning patients who are currently admitted are blocked (409). They get a new token after discharge.
        - Returning patients with an open token are blocked (409) until that token is completed or cancelled.
-    4. Records Front-Desk Consultation Fee in FinancialLedger
+    4. Sets the consultation fee on the new token. The fee is owed after the consultation
+       and is collected at billing, not at the counter.
     5. Broadcasts real-time WebSocket event
     """
     full_name = intake_data.full_name.strip()
     phone = intake_data.phone.strip()
+
+
 
 
 
@@ -419,8 +481,12 @@ async def register_patient_intake(
 
 
 
+
+
     base_username = f"{first_name}{phone_last4}"
     raw_password = f"{first_name}@123"
+
+
 
 
 
@@ -437,7 +503,11 @@ async def register_patient_intake(
 
 
 
+
+
     is_new_patient = existing_profile is None
+
+
 
 
 
@@ -459,6 +529,8 @@ async def register_patient_intake(
 
 
 
+
+
         # Block a second open token. Nothing has been written yet, so nothing is saved on 409.
         open_token = await find_open_token(db, existing_profile.mrn)
         if open_token:
@@ -473,6 +545,8 @@ async def register_patient_intake(
 
 
 
+
+
         # Returning patient: reuse MRN and account, do not create new credentials or change the email
         mrn = existing_profile.mrn
         user_id = existing_profile.user_id
@@ -480,6 +554,8 @@ async def register_patient_intake(
         username = existing_user.username if existing_user else None
         temporary_password = None
         clean_email = None
+
+
 
 
 
@@ -507,6 +583,8 @@ async def register_patient_intake(
 
 
 
+
+
         # New patient: generate a unique username if the base one is taken
         username = base_username
         user_check = await db.execute(select(User).where(User.username == base_username))
@@ -515,6 +593,8 @@ async def register_patient_intake(
                 select(func.count(User.id)).where(User.username.like(f"{base_username}%"))
             )
             username = f"{base_username}{(suffix_count.scalar() or 0) + 1}"
+
+
 
 
 
@@ -534,6 +614,8 @@ async def register_patient_intake(
         db.add(new_user)
         await db.flush()  # Populates new_user.id
         user_id = new_user.id
+
+
 
 
 
@@ -561,6 +643,8 @@ async def register_patient_intake(
 
 
 
+
+
     # 3. Determine OPD token number sequence
     today_tokens_count = await db.execute(select(func.count(OpdQueue.id)))
     seq = (today_tokens_count.scalar() or 0) + 1
@@ -572,17 +656,25 @@ async def register_patient_intake(
 
 
 
+
+
     # Determine status based on emergency flag
     initial_status = "DISPATCHED TO ER" if intake_data.is_emergency else "WAITING"
     priority = "CRITICAL / EMERGENCY" if intake_data.is_emergency else intake_data.priority
-    fee_amount = intake_data.consultation_fee if intake_data.consultation_fee is not None else 50.0
+    fee_amount = (
+        intake_data.consultation_fee
+        if intake_data.consultation_fee is not None
+        else DEFAULT_CONSULTATION_FEE
+    )
 
 
 
 
 
 
-    # 4. Insert into OpdQueue
+
+
+    # 4. Insert into OpdQueue. The fee is stored on the token and billed after the consultation.
     queue_entry = OpdQueue(
         id=queue_id,
         token_number=token_str,
@@ -604,22 +696,6 @@ async def register_patient_intake(
 
 
 
-    # 5. Record Financial Ledger Transaction
-    if fee_amount > 0:
-        ledger = FinancialLedger(
-            id=generate_tx_id(),
-            mrn=mrn,
-            patient_name=full_name,
-            transaction_type="OPD Consultation Fee",
-            amount=fee_amount,
-            payment_method=intake_data.payment_method or "Front Desk Cash/Card",
-            status="PAID",
-        )
-        db.add(ledger)
-
-
-
-
 
 
     await db.commit()
@@ -630,7 +706,9 @@ async def register_patient_intake(
 
 
 
-    # 6. Broadcast Real-time WebSocket Event
+
+
+    # 5. Broadcast Real-time WebSocket Event
     try:
         await ws_manager.broadcast(
             "queue",
@@ -648,6 +726,8 @@ async def register_patient_intake(
         )
     except Exception as ws_err:
         logger.warning(f"WebSocket broadcast skipped: {ws_err}")
+
+
 
 
 

@@ -1,15 +1,24 @@
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from typing import Optional
 
-from sqlalchemy import Boolean, DateTime, ForeignKey, Integer, String, UniqueConstraint
+
+from sqlalchemy import Boolean, DateTime, ForeignKey, Integer, String, UniqueConstraint, or_
 from sqlalchemy.orm import Mapped, mapped_column
 
+
 from app.core.database import Base
+
+
+
+VIEW_WINDOW = timedelta(hours=24)  # a viewed message stays this long after the other side opens it
+UNREAD_LIFETIME = timedelta(days=7)  # an unread, unsaved message is removed this long after it was sent
+
 
 
 def utc_now_naive() -> datetime:
     """UTC time without tzinfo, to match the existing DateTime columns."""
     return datetime.now(timezone.utc).replace(tzinfo=None)
+
 
 
 def thread_is_closed(thread, token, admission) -> bool:
@@ -27,11 +36,13 @@ def thread_is_closed(thread, token, admission) -> bool:
     return True
 
 
+
 class CareThread(Base):
     __tablename__ = "care_threads"
     __table_args__ = (
         UniqueConstraint("staff_a_user_id", "staff_b_user_id", name="uq_care_threads_staff_pair"),
     )
+
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
     thread_type: Mapped[str] = mapped_column(String(10), index=True)  # OPD | WARD | STAFF
@@ -50,8 +61,10 @@ class CareThread(Base):
     created_at: Mapped[datetime] = mapped_column(DateTime, default=utc_now_naive)
 
 
+
 class CareMessage(Base):
     __tablename__ = "care_messages"
+
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
     thread_id: Mapped[int] = mapped_column(
@@ -64,6 +77,24 @@ class CareMessage(Base):
     is_saved: Mapped[bool] = mapped_column(Boolean, default=False)
     saved_by_user_id: Mapped[Optional[int]] = mapped_column(Integer, ForeignKey("users.id"), nullable=True)
     saved_at: Mapped[Optional[datetime]] = mapped_column(DateTime, nullable=True)
-    # Set when the other side has read the message. Hidden at once, deleted by cleanup.
-    cleared_at: Mapped[Optional[datetime]] = mapped_column(DateTime, nullable=True)
+    # Set the first time the other side opens the message. Hidden 24 hours later, deleted by cleanup.
+    viewed_at: Mapped[Optional[datetime]] = mapped_column(DateTime, nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime, default=utc_now_naive, index=True)
+
+
+
+def message_is_hidden(msg, now: datetime) -> bool:
+    """True when a message was viewed more than VIEW_WINDOW ago and was never saved."""
+    if msg.is_saved or msg.viewed_at is None:
+        return False
+    return msg.viewed_at <= now - VIEW_WINDOW
+
+
+
+def visible_message_clause(now: datetime):
+    """SQL filter that matches message_is_hidden(): keep saved, unviewed, or recently viewed."""
+    return or_(
+        CareMessage.is_saved.is_(True),
+        CareMessage.viewed_at.is_(None),
+        CareMessage.viewed_at > now - VIEW_WINDOW,
+    )

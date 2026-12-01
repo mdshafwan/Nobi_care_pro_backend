@@ -1,27 +1,3 @@
-"""
-Demo database seed for Nobi Care Pro.
-
-Run from the project root:
-    python -m seed
-
-WARNING: this drops and recreates every table. All existing data is replaced.
-Sign out in every browser before running it, because stored tokens point at old user ids.
-
-Seeded state:
-- 4 staff accounts and 3 patient accounts (Liam, Maya, Omar).
-- Attendant name, relation and phone for each patient (demo values).
-- OPD tokens: TK-101 (Liam, completed), TK-102 (Omar, completed by admission), TK-103 (Maya, waiting).
-- 12 beds. Omar is an active inpatient in GW-101 at the GW-101 daily rate (1,500), copied onto his admission.
-  The bed charge is calculated on the bill, not stored as a row.
-- Liam's consultation on TK-101. Omar's consultation and admission (adm-seed-0001) on TK-102.
-- Price list (23 rows) and four orders for Omar (order lines total 840).
-- Ledger: three OPD fees and Omar's 25,000 deposit (total 26,500).
-- Seven days of vitals for each patient. Blood sugar is recorded on every other reading (FASTING or RANDOM).
-  Unmeasured values are left empty. Omar's latest reading is linked to his admission.
-- Lab reports, and one audit row.
-- Disease master (41 rows, precautions and ICD-10 codes). Chronic cholestasis has no ICD-10 code and cannot be picked as a diagnosis.
-- Symptom master (from the symptom checker dataset header, duplicates removed).
-"""
 import asyncio
 from datetime import date, datetime, timedelta
 from typing import Any, Dict, List, Optional
@@ -41,12 +17,19 @@ from app.models.domain import (
     OpdQueue,
     PatientProfile,
     PatientVital,
+    PaymentMethodMaster,
+    PaymentTypeMaster,
     PriceItem,
     Prescription,
     SymptomMaster,
     User,
     utc_now_naive,
 )
+import app.models.advance  
+from app.models.opd_billing import OpdOrder, OpdVisitBill  # noqa: F401
+# Registers the care tables (care_threads, care_messages) on Base.metadata.
+# Without this import, drop_all skips them and fails on the admissions foreign key.
+import app.models.care  # noqa: F401
 
 
 DOCTOR_NAME = "Dr. Sarah Jenkins"
@@ -55,7 +38,6 @@ MAIN_FACILITY = "Nobi Care Pro Main Campus"
 OPD_FEE = 500.0
 ADMISSION_DEPOSIT = 25000.0
 ADMISSION_DEPOSIT_LABEL = "Admission Deposit"
-OPD_FEE_LABEL = "OPD Consultation Fee"
 
 
 LIAM_MRN = "MRN-2025-0001"
@@ -161,6 +143,27 @@ def symptom_original_names() -> List[str]:
 
 SYMPTOM_NAMES: List[str] = symptom_original_names()
 SYMPTOM_NAME_SET = set(SYMPTOM_NAMES)
+
+
+# ---------------------------------------------------------------------------
+# Payment masters (billing reads these from the database)
+# ---------------------------------------------------------------------------
+
+
+# (code, label, requires_reference, reference_label, sort_order)
+PAYMENT_METHOD_SEED: List[tuple] = [
+    ("CASH", "Cash", False, None, 1),
+    ("CHEQUE", "Cheque", True, "Cheque number", 2),
+    ("CARD", "Card", True, "Card transaction ID", 3),
+]
+
+
+# (method code, type label, sort_order). Only Card has types.
+PAYMENT_TYPE_SEED: List[tuple] = [
+    ("CARD", "Axis Debit Card", 1),
+    ("CARD", "Indian Debit Card", 2),
+    ("CARD", "ICICI Credit Card", 3),
+]
 
 
 # ---------------------------------------------------------------------------
@@ -362,6 +365,32 @@ def build_staff() -> List[User]:
     ]
 
 
+def build_payment_methods() -> List[PaymentMethodMaster]:
+    return [
+        PaymentMethodMaster(
+            code=code,
+            label=label,
+            requires_reference=requires_reference,
+            reference_label=reference_label,
+            is_active=True,
+            sort_order=sort_order,
+        )
+        for code, label, requires_reference, reference_label, sort_order in PAYMENT_METHOD_SEED
+    ]
+
+
+def build_payment_types() -> List[PaymentTypeMaster]:
+    return [
+        PaymentTypeMaster(
+            method_code=method_code,
+            label=label,
+            is_active=True,
+            sort_order=sort_order,
+        )
+        for method_code, label, sort_order in PAYMENT_TYPE_SEED
+    ]
+
+
 def build_disease_master() -> List[DiseaseMaster]:
     return [
         DiseaseMaster(
@@ -525,6 +554,12 @@ async def seed() -> None:
         # 1b. Symptom checker masters ---------------------------------------
         db.add_all(build_disease_master())
         db.add_all(build_symptom_master())
+
+        # 1c. Payment masters (billing reads these from the database) -------
+        db.add_all(build_payment_methods())
+        await db.flush()
+        db.add_all(build_payment_types())
+        await db.flush()
 
         # 2. OPD tokens -----------------------------------------------------
         patient_names = {p["mrn"]: p["full_name"] for p in PATIENTS}
@@ -710,7 +745,7 @@ async def seed() -> None:
                 has_critical=False,
             )
         )
-        # Pending lab order created by Omar's Chest X-ray (order below links to it).
+        # Pending lab order created by Omar's Chest X-ray (admission order below links to it).
         db.add(
             LabReport(
                 id="lab-seed-omar-cxr",
@@ -718,6 +753,22 @@ async def seed() -> None:
                 admission_id=ADMISSION_ID,
                 patient_name="Omar Khan",
                 test_name="Chest X-ray",
+                collection_date=date.today().isoformat(),
+                file_path="",
+                status="ORDERED",
+                biomarkers=[],
+                ai_summary=None,
+                has_critical=False,
+            )
+        )
+        # Pending lab order created by Liam's OPD CBC (OPD order below links to it).
+        db.add(
+            LabReport(
+                id="lab-seed-liam-cbc",
+                mrn=LIAM_MRN,
+                admission_id=None,
+                patient_name="Liam Anderson",
+                test_name="Complete Blood Count (CBC)",
                 collection_date=date.today().isoformat(),
                 file_path="",
                 status="ORDERED",
@@ -742,7 +793,8 @@ async def seed() -> None:
             )
         await db.flush()
 
-        # 9. Omar's four sample orders (order lines total 840) --------------
+        # 9. Orders -------------------------------------------------------
+        # Omar's four admission orders (order lines total 840).
         ordered_at = hours_ago(2)
         db.add_all(
             [
@@ -822,54 +874,67 @@ async def seed() -> None:
             ]
         )
 
-        # 10. Ledger: three OPD fees and Omar's admission deposit (total 26,500)
+        # Liam's two OPD orders from his consultation on TK-101 (total 360).
+        visit_at = hours_ago(3)
         db.add_all(
             [
-                FinancialLedger(
-                    id="LED-SEED-0001",
+                OpdOrder(
+                    id="opo-seed-0001",
+                    opd_token_id="tok-tk-101",
                     mrn=LIAM_MRN,
-                    admission_id=None,
-                    patient_name="Liam Anderson",
-                    transaction_type=OPD_FEE_LABEL,
-                    amount=OPD_FEE,
-                    payment_method="CASH",
-                    status="PAID",
-                    created_at=hours_ago(3),
+                    order_type="TEST",
+                    item_name="Complete Blood Count (CBC)",
+                    dose=None,
+                    route=None,
+                    frequency=None,
+                    duration_days=None,
+                    instructions=None,
+                    quantity=1,
+                    unit_price=350.0,
+                    total_amount=350.0,
+                    ordered_by=DOCTOR_NAME,
+                    ordered_at=visit_at,
+                    lab_report_id="lab-seed-liam-cbc",
+                    billing_removed=False,
                 ),
-                FinancialLedger(
-                    id="LED-SEED-0002",
-                    mrn=OMAR_MRN,
-                    admission_id=None,
-                    patient_name="Omar Khan",
-                    transaction_type=OPD_FEE_LABEL,
-                    amount=OPD_FEE,
-                    payment_method="CARD",
-                    status="PAID",
-                    created_at=hours_ago(2),
-                ),
-                FinancialLedger(
-                    id="LED-SEED-0003",
-                    mrn=MAYA_MRN,
-                    admission_id=None,
-                    patient_name="Maya Patel",
-                    transaction_type=OPD_FEE_LABEL,
-                    amount=OPD_FEE,
-                    payment_method="CASH",
-                    status="PAID",
-                    created_at=hours_ago(1),
-                ),
-                FinancialLedger(
-                    id="LED-SEED-0004",
-                    mrn=OMAR_MRN,
-                    admission_id=ADMISSION_ID,
-                    patient_name="Omar Khan",
-                    transaction_type=ADMISSION_DEPOSIT_LABEL,
-                    amount=ADMISSION_DEPOSIT,
-                    payment_method="CARD",
-                    status="PAID",
-                    created_at=admitted_at,
+                OpdOrder(
+                    id="opo-seed-0002",
+                    opd_token_id="tok-tk-101",
+                    mrn=LIAM_MRN,
+                    order_type="MEDICINE",
+                    item_name="Paracetamol 500 mg",
+                    dose="1 tablet",
+                    route=None,
+                    frequency="Thrice Daily (TDS)",
+                    duration_days=2,
+                    instructions=None,
+                    quantity=5,
+                    unit_price=2.0,
+                    total_amount=10.0,
+                    ordered_by=DOCTOR_NAME,
+                    ordered_at=visit_at,
+                    lab_report_id=None,
+                    billing_removed=False,
                 ),
             ]
+        )
+
+        # 10. Ledger: Omar's admission deposit only. No consultation fee is recorded as paid. -----
+        db.add(
+            FinancialLedger(
+                id="LED-SEED-0001",
+                mrn=OMAR_MRN,
+                admission_id=ADMISSION_ID,
+                opd_token_id=None,
+                patient_name="Omar Khan",
+                transaction_type=ADMISSION_DEPOSIT_LABEL,
+                amount=ADMISSION_DEPOSIT,
+                payment_method="CARD",
+                payment_type="Axis Debit Card",
+                reference="CARD-SEED-0001",
+                status="PAID",
+                created_at=admitted_at,
+            )
         )
 
         # 11. Audit ---------------------------------------------------------
@@ -887,12 +952,13 @@ async def seed() -> None:
 
     await engine.dispose()
 
-    ledger_total = sum([OPD_FEE, OPD_FEE, OPD_FEE, ADMISSION_DEPOSIT])
     coded = sum(1 for d in DISEASES if d[6])
     print("Seed complete.")
     print(
         f"Staff: 4 | Patients: {len(PATIENTS)} | Tokens: {len(TOKENS)} | Beds: {len(BEDS)} | "
-        f"Price items: {len(PRICE_LIST)} | Orders: 4 | Ledger rows: 4 (total {ledger_total}) | "
+        f"Price items: {len(PRICE_LIST)} | Orders: 4 | OPD orders: 2 | "
+        f"Ledger rows: 1 (total {ADMISSION_DEPOSIT}) | "
+        f"Payment methods: {len(PAYMENT_METHOD_SEED)} | Payment types: {len(PAYMENT_TYPE_SEED)} | "
         f"Diseases: {len(DISEASES)} | Symptoms: {len(SYMPTOM_NAMES)}"
     )
     print(f"ICD-10 codes: {coded} of {len(DISEASES)} (Chronic cholestasis has none)")

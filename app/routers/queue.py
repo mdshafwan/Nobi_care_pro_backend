@@ -1,14 +1,18 @@
 import logging
 from typing import List, Optional
 
+
+
 from fastapi import APIRouter, Depends, HTTPException
 from sqlalchemy import select, func
 from sqlalchemy.ext.asyncio import AsyncSession
 
+
+
 from app.core.database import get_db
 from app.core.security import get_current_user, require_roles
 from app.core.websocket import ws_manager
-from app.models.domain import User, PatientProfile, TokenRequest, OpdQueue, FinancialLedger
+from app.models.domain import User, PatientProfile, TokenRequest, OpdQueue
 from app.schemas.api_schemas import (
     TokenRequestCreate,
     TokenRequestApprove,
@@ -20,14 +24,17 @@ from app.utils.helpers import (
     generate_request_id,
     generate_queue_id,
     generate_token_number,
-    generate_tx_id,
     get_current_time_str,
     get_current_date_str,
 )
 
 
+
+
 logger = logging.getLogger("nobi_care.queue")
 router = APIRouter(prefix="/api/queue", tags=["OPD Live Queue & Token Requests"])
+
+
 
 
 DESK_ROLES = ["receptionist", "admin", "super_admin"]
@@ -51,6 +58,8 @@ ACTIVE_QUEUE_STATUSES = [
 CLOSED_QUEUE_STATUSES = ["COMPLETED", "CANCELLED"]
 
 
+
+
 async def get_own_patient_profile(db: AsyncSession, user: User) -> PatientProfile:
     """Return the PatientProfile linked to the logged-in patient account."""
     result = await db.execute(
@@ -63,6 +72,8 @@ async def get_own_patient_profile(db: AsyncSession, user: User) -> PatientProfil
             detail="No patient profile is linked to this account.",
         )
     return profile
+
+
 
 
 async def find_pending_request(db: AsyncSession, mrn: str) -> Optional[TokenRequest]:
@@ -78,6 +89,8 @@ async def find_pending_request(db: AsyncSession, mrn: str) -> Optional[TokenRequ
     return result.scalars().first()
 
 
+
+
 async def find_active_token(db: AsyncSession, mrn: str) -> Optional[OpdQueue]:
     """The patient's newest token that is not COMPLETED or CANCELLED."""
     result = await db.execute(
@@ -89,6 +102,8 @@ async def find_active_token(db: AsyncSession, mrn: str) -> Optional[OpdQueue]:
         .order_by(OpdQueue.created_at.desc())
     )
     return result.scalars().first()
+
+
 
 
 
@@ -107,6 +122,8 @@ async def list_token_requests(
         query = query.where(func.upper(TokenRequest.status) == status_filter.upper())
     result = await db.execute(query)
     return result.scalars().all()
+
+
 
 
 
@@ -130,6 +147,8 @@ async def list_my_token_requests(
 
 
 
+
+
 @router.post(
     "/requests",
     response_model=TokenRequestOut,
@@ -148,6 +167,8 @@ async def create_token_request(
     """
     profile = await get_own_patient_profile(db, current_user)
 
+
+
     pending = await find_pending_request(db, profile.mrn)
     if pending:
         raise HTTPException(
@@ -156,6 +177,8 @@ async def create_token_request(
                    "Please wait for it to be reviewed.",
         )
 
+
+
     active = await find_active_token(db, profile.mrn)
     if active:
         raise HTTPException(
@@ -163,6 +186,8 @@ async def create_token_request(
             detail=f"You already have an active token ({active.token_number}). "
                    "Please wait for your current visit to finish before booking another.",
         )
+
+
 
     new_req = TokenRequest(
         id=generate_request_id(),
@@ -182,6 +207,8 @@ async def create_token_request(
     await db.commit()
     await db.refresh(new_req)
 
+
+
     # Real-time WebSocket broadcast to reception desk
     try:
         await ws_manager.broadcast(
@@ -198,7 +225,11 @@ async def create_token_request(
     except Exception as ws_err:
         logger.warning(f"WebSocket broadcast skipped: {ws_err}")
 
+
+
     return new_req
+
+
 
 
 
@@ -217,14 +248,20 @@ async def approve_and_issue_token(
     req_res = await db.execute(select(TokenRequest).where(TokenRequest.id == request_id))
     token_req = req_res.scalar_one_or_none()
 
+
+
     if not token_req:
         raise HTTPException(status_code=404, detail="Token request not found")
+
+
 
     if (token_req.status or "").upper() != "PENDING":
         raise HTTPException(
             status_code=409,
             detail=f"Request {request_id} is already {token_req.status}.",
         )
+
+
 
     active = await find_active_token(db, token_req.mrn)
     if active:
@@ -234,14 +271,20 @@ async def approve_and_issue_token(
                    "Complete that visit before issuing a new token.",
         )
 
+
+
     token_req.status = "APPROVED"
     token_req.doctor_assigned = approval.doctor_assigned
+
+
 
     # Sequence number for the new token
     count_res = await db.execute(select(func.count(OpdQueue.id)))
     total_tokens = count_res.scalar() or 0
     token_str = generate_token_number(total_tokens + 1)
     queue_id = generate_queue_id()
+
+
 
     new_queue_entry = OpdQueue(
         id=queue_id,
@@ -259,20 +302,17 @@ async def approve_and_issue_token(
     )
     db.add(new_queue_entry)
 
-    # Financial ledger entry
-    ledger_entry = FinancialLedger(
-        id=generate_tx_id(),
-        mrn=token_req.mrn,
-        patient_name=token_req.patient_name,
-        transaction_type="OPD Consultation Fee",
-        amount=approval.fee,
-        payment_method="Card / Front Desk",
-        status="PAID",
-    )
-    db.add(ledger_entry)
+
+
+    # No payment is recorded here. The consultation fee stays on the token
+    # and is collected at billing after the consultation.
+
+
 
     await db.commit()
     await db.refresh(new_queue_entry)
+
+
 
     try:
         await ws_manager.broadcast(
@@ -291,7 +331,11 @@ async def approve_and_issue_token(
     except Exception as ws_err:
         logger.warning(f"WebSocket broadcast skipped: {ws_err}")
 
+
+
     return new_queue_entry
+
+
 
 
 
@@ -308,8 +352,12 @@ async def reject_token_request(
     req_res = await db.execute(select(TokenRequest).where(TokenRequest.id == request_id))
     token_req = req_res.scalar_one_or_none()
 
+
+
     if not token_req:
         raise HTTPException(status_code=404, detail="Token request not found")
+
+
 
     if (token_req.status or "").upper() != "PENDING":
         raise HTTPException(
@@ -317,8 +365,12 @@ async def reject_token_request(
             detail=f"Request {request_id} is already {token_req.status}.",
         )
 
+
+
     token_req.status = "REJECTED"
     await db.commit()
+
+
 
     try:
         await ws_manager.broadcast(
@@ -329,7 +381,11 @@ async def reject_token_request(
     except Exception as ws_err:
         logger.warning(f"WebSocket broadcast skipped: {ws_err}")
 
+
+
     return {"status": "success", "message": f"Request {request_id} rejected."}
+
+
 
 
 
@@ -349,12 +405,18 @@ async def get_active_opd_queue(
         .order_by(OpdQueue.created_at.asc())
     )
 
+
+
     if current_user.role == "patient":
         profile = await get_own_patient_profile(db, current_user)
         query = query.where(func.upper(OpdQueue.mrn) == (profile.mrn or "").upper())
 
+
+
     result = await db.execute(query)
     return result.scalars().all()
+
+
 
 
 
@@ -367,10 +429,14 @@ async def get_patient_live_token(
     """Latest OPD token for an MRN. Patients may only read their own."""
     clean_mrn = mrn.strip().upper()
 
+
+
     if current_user.role == "patient":
         profile = await get_own_patient_profile(db, current_user)
         if (profile.mrn or "").upper() != clean_mrn:
             raise HTTPException(status_code=403, detail="You can only view your own token.")
+
+
 
     result = await db.execute(
         select(OpdQueue)
@@ -378,6 +444,8 @@ async def get_patient_live_token(
         .order_by(OpdQueue.created_at.desc())
     )
     return result.scalars().first()
+
+
 
 
 
@@ -399,9 +467,13 @@ async def update_token_status(
     clean = queue_id.strip()
     entry: Optional[OpdQueue] = None
 
+
+
     # 1) Queue ID
     by_id = await db.execute(select(OpdQueue).where(OpdQueue.id == clean))
     entry = by_id.scalar_one_or_none()
+
+
 
     # 2) Token number
     if entry is None:
@@ -409,6 +481,8 @@ async def update_token_status(
             select(OpdQueue).where(func.upper(OpdQueue.token_number) == clean.upper())
         )
         entry = by_token.scalars().first()
+
+
 
     # 3) MRN: prefer the row that is still active, otherwise the newest row
     if entry is None:
@@ -424,8 +498,12 @@ async def update_token_status(
                 rows[0],
             )
 
+
+
     if entry is None:
         raise HTTPException(status_code=404, detail=f"Queue token '{queue_id}' not found")
+
+
 
     new_status = status_update.status.strip().upper().replace(" ", "_")
     if new_status not in ALLOWED_QUEUE_STATUSES:
@@ -435,8 +513,12 @@ async def update_token_status(
         )
     entry.status = new_status
 
+
+
     await db.commit()
     await db.refresh(entry)
+
+
 
     # Broadcast event type based on new state
     event_name = f"TOKEN_{entry.status}"
@@ -444,6 +526,8 @@ async def update_token_status(
         event_name = "CONSULTATION_STARTED"
     elif entry.status == "COMPLETED":
         event_name = "CONSULTATION_COMPLETED"
+
+
 
     try:
         await ws_manager.broadcast(
@@ -457,5 +541,7 @@ async def update_token_status(
         )
     except Exception as ws_err:
         logger.warning(f"WebSocket broadcast skipped: {ws_err}")
+
+
 
     return entry

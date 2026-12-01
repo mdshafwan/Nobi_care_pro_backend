@@ -1,6 +1,7 @@
 """
 Clinical routes: consultations (encounters), vitals and prescriptions.
 
+
 Behaviour:
 - Only doctors write consultations, vitals and prescriptions.
 - Doctors can read any patient's records. A patient can read, and mark taken,
@@ -14,13 +15,17 @@ Behaviour:
 - HOSPITAL visits need an exact token match (token number first). The token must be
   WAITING, IN_CONSULTATION or DISPATCHED TO ER (emergency), and it can have only one
   consultation. The token row is locked for the save. If no token matches, nothing is saved.
+- HOSPITAL visits: every medicine and injection must be an active price list row of the
+  same type. Unknown or inactive names are refused, so every saved item can be billed.
 - EXTERNAL visits (another hospital) save the encounter only. Their medicines stay in
   the encounter record and never enter the active Prescription list. No token is touched,
   and no lab orders are created, so recommended tests are rejected.
-- Recommended tests must be exact names from the test master list. They are saved as
+- Recommended tests must be active TEST rows in the price list. They are saved as
   LabReport rows with status ORDERED and no file.
 - Medicines and injections are saved as Prescription rows with item_type and route.
-- All validation runs before any write. Unknown diagnoses or symptoms return 422 and nothing is saved.
+- IV fluids are ordered on admission only. They are refused at consultation.
+- All validation runs before any write. Unknown diagnoses, symptoms, tests or items return 422
+  and nothing is saved.
 - The token closes only after the whole save commits. Any failure rolls back and
   returns a 500 that the frontend shows on the form.
 - Vitals: doctor only. The recording doctor is taken from the login, never from the request.
@@ -31,6 +36,7 @@ Behaviour:
 """
 
 
+
 import logging
 import re
 import uuid
@@ -38,11 +44,13 @@ from datetime import date
 from typing import Any, Dict, List, Optional, Tuple, Union
 
 
+
 from fastapi import APIRouter, Depends, HTTPException, Query, status
 from pydantic import AliasChoices, BaseModel, ConfigDict, Field, model_validator
 from sqlalchemy import func, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
+
 
 
 from app.core.database import get_db
@@ -56,6 +64,7 @@ from app.models.domain import (
     OpdQueue,
     PatientProfile,
     PatientVital,
+    PriceItem,
     Prescription,
     SymptomMaster,
     User,
@@ -63,10 +72,13 @@ from app.models.domain import (
 )
 
 
+
 logger = logging.getLogger(__name__)
 
 
+
 router = APIRouter(prefix="/api/clinical", tags=["Clinical"])
+
 
 
 VALID_VISIT_SOURCES = {"HOSPITAL", "EXTERNAL"}
@@ -80,6 +92,7 @@ DEFAULT_SPECIALTY = "Internal Medicine & Cardiology"
 BLOOD_SUGAR_TYPES = {"FASTING", "RANDOM"}
 
 
+
 # Accepts "Name (CODE)" and "Name (ICD-10 CODE)". The name part may contain brackets.
 DIAGNOSIS_PATTERN = re.compile(
     r"^(?P<name>.+?)\s*\(\s*(?:ICD-10\s+)?(?P<code>[A-Za-z][0-9][0-9A-Za-z]*(?:\.[0-9A-Za-z]+)?)\s*\)\s*$",
@@ -87,32 +100,16 @@ DIAGNOSIS_PATTERN = re.compile(
 )
 
 
-# Exact names from the approved test master list (matches TEST_GROUPS on the consultation page).
-TEST_MASTER_LIST: List[str] = [
-    "Urine Routine & Microscopy (R/M)",
-    "Urine Culture & Sensitivity (C/S)",
-    "Complete Blood Count (CBC)",
-    "HbA1c",
-    "Fasting Blood Sugar",
-    "Lipid Profile",
-    "Kidney Function (Creatinine, Urea)",
-    "Liver Function Test (LFT)",
-    "Thyroid Profile (TSH)",
-    "Dengue NS1 Antigen",
-    "Chest X-ray",
-    "Abdominal Ultrasound",
-    "ECG",
-]
-TEST_MASTER_SET = set(TEST_MASTER_LIST)
-
 
 # ---------------------------------------------------------------------------
 # Request models
 # ---------------------------------------------------------------------------
 
 
+
 class PrescriptionItemInput(BaseModel):
     model_config = ConfigDict(populate_by_name=True)
+
 
     name: Optional[str] = Field(
         default="",
@@ -133,14 +130,18 @@ class PrescriptionItemInput(BaseModel):
     route: Optional[str] = None
 
 
+
 class PrescriptionAdd(PrescriptionItemInput):
     model_config = ConfigDict(populate_by_name=True)
+
 
     encounter_id: int = Field(validation_alias=AliasChoices("encounter_id", "encounterId"))
 
 
+
 class EncounterCreate(BaseModel):
     model_config = ConfigDict(populate_by_name=True)
+
 
     patient_mrn: str = Field(
         validation_alias=AliasChoices("patient_mrn", "patientMrn", "mrn"),
@@ -191,10 +192,12 @@ class EncounterCreate(BaseModel):
     )
 
 
+
 class VitalsCreate(BaseModel):
     # extra="forbid": an unknown field returns 422 with its name, never silently dropped.
     # recorded_by is not accepted here. It always comes from the logged-in doctor.
     model_config = ConfigDict(populate_by_name=True, extra="forbid")
+
 
     patient_mrn: str = Field(
         validation_alias=AliasChoices("patient_mrn", "patientMrn", "mrn"),
@@ -236,6 +239,7 @@ class VitalsCreate(BaseModel):
     # Optional note about this reading. Up to 255 characters. Blank is saved as empty.
     notes: Optional[str] = Field(default=None, max_length=255)
 
+
     @model_validator(mode="after")
     def check_blood_sugar_type(self) -> "VitalsCreate":
         kind = _text(self.blood_sugar_type).upper()
@@ -250,9 +254,11 @@ class VitalsCreate(BaseModel):
         return self
 
 
+
 # ---------------------------------------------------------------------------
 # Helpers
 # ---------------------------------------------------------------------------
+
 
 
 def _text(value: Any, default: str = "") -> str:
@@ -262,8 +268,10 @@ def _text(value: Any, default: str = "") -> str:
     return text or default
 
 
+
 def _role(user: User) -> str:
     return _text(user.role).lower()
+
 
 
 def _require_doctor(user: User) -> None:
@@ -271,9 +279,11 @@ def _require_doctor(user: User) -> None:
         raise HTTPException(status_code=403, detail="Only doctors can do this.")
 
 
+
 def _is_own_record(user: User, mrn: str) -> bool:
     own_mrn = _text(user.staff_or_mrn_id)
     return bool(own_mrn) and own_mrn == mrn and _role(user) not in STAFF_ROLES
+
 
 
 def _require_doctor_or_own(user: User, mrn: str) -> None:
@@ -282,8 +292,10 @@ def _require_doctor_or_own(user: User, mrn: str) -> None:
     raise HTTPException(status_code=403, detail="You can only view your own records.")
 
 
+
 def _today() -> str:
     return date.today().isoformat()
+
 
 
 def _unique_tests(tests: List[str]) -> List[str]:
@@ -297,12 +309,18 @@ def _unique_tests(tests: List[str]) -> List[str]:
     return result
 
 
+
 def _validate_items(items: List[PrescriptionItemInput]) -> None:
     for item in items:
         name = _text(item.name)
         if not name:
             raise HTTPException(status_code=422, detail="Every medicine or injection row needs a name.")
         item_type = _text(item.item_type, "MEDICINE").upper()
+        if item_type == "IV_FLUID":
+            raise HTTPException(
+                status_code=422,
+                detail=f"'{name}' is an IV fluid. IV fluids are ordered on admission only. Remove it and try again. Nothing was saved.",
+            )
         if item_type not in VALID_ITEM_TYPES:
             raise HTTPException(status_code=422, detail=f"Unknown item type for '{name}'.")
         if item_type == "INJECTION" and _text(item.route).upper() not in VALID_ROUTES:
@@ -312,14 +330,17 @@ def _validate_items(items: List[PrescriptionItemInput]) -> None:
             )
 
 
+
 def _item_type(item: PrescriptionItemInput) -> str:
     return _text(item.item_type, "MEDICINE").upper()
+
 
 
 def _route_for(item: PrescriptionItemInput) -> Optional[str]:
     if _item_type(item) != "INJECTION":
         return None
     return _text(item.route).upper() or None
+
 
 
 def _encounter_json(item: PrescriptionItemInput, doctor_name: str) -> Dict[str, Any]:
@@ -336,6 +357,7 @@ def _encounter_json(item: PrescriptionItemInput, doctor_name: str) -> Dict[str, 
         "route": _route_for(item),
         "prescribed_by": doctor_name,
     }
+
 
 
 def _encounter_out(e: ClinicalEncounter) -> Dict[str, Any]:
@@ -362,8 +384,10 @@ def _encounter_out(e: ClinicalEncounter) -> Dict[str, Any]:
     }
 
 
+
 def _row_out(row: Any) -> Dict[str, Any]:
     return {c.name: getattr(row, c.name) for c in row.__table__.columns}
+
 
 
 async def _find_token_for_update(db: AsyncSession, payload: EncounterCreate) -> Optional[OpdQueue]:
@@ -384,12 +408,14 @@ async def _find_token_for_update(db: AsyncSession, payload: EncounterCreate) -> 
     return result.scalars().first()
 
 
+
 def _split_diagnosis(raw: str) -> Tuple[str, Optional[str]]:
     """Returns (name, code). Code is None when the text has no "(CODE)" part."""
     match = DIAGNOSIS_PATTERN.match(raw)
     if match:
         return _text(match.group("name")), match.group("code").upper()
     return raw, None
+
 
 
 async def resolve_diagnosis(db: AsyncSession, raw_value: Any, label: str) -> str:
@@ -404,6 +430,7 @@ async def resolve_diagnosis(db: AsyncSession, raw_value: Any, label: str) -> str
             status_code=422,
             detail=f"Pick the {label} from the disease list. Nothing was saved.",
         )
+
 
     name, code = _split_diagnosis(raw)
     result = await db.execute(
@@ -431,6 +458,7 @@ async def resolve_diagnosis(db: AsyncSession, raw_value: Any, label: str) -> str
     return f"{disease.display_name} ({disease.icd10_code})"
 
 
+
 async def resolve_symptoms(db: AsyncSession, names: List[Any]) -> List[str]:
     """
     Pick-only check for symptoms. Returns the cleaned list of original names, order kept.
@@ -455,6 +483,70 @@ async def resolve_symptoms(db: AsyncSession, names: List[Any]) -> List[str]:
     return cleaned
 
 
+
+async def resolve_tests(db: AsyncSession, names: List[str]) -> List[str]:
+    """
+    Pick-only check for recommended tests. Each name must be an active TEST row in the price list.
+    Returns the names unchanged. Raises 422 with the names that are missing or inactive.
+    """
+    if not names:
+        return []
+    result = await db.execute(
+        select(PriceItem.item_name).where(
+            PriceItem.item_type == "TEST",
+            PriceItem.is_active.is_(True),
+            PriceItem.item_name.in_(names),
+        )
+    )
+    found = set(result.scalars().all())
+    unknown = [name for name in names if name not in found]
+    if unknown:
+        raise HTTPException(
+            status_code=422,
+            detail=f"Not an active test in the price list: {', '.join(unknown)}. Remove them and try again. Nothing was saved.",
+        )
+    return names
+
+
+
+async def resolve_price_items(
+    db: AsyncSession,
+    items: List[PrescriptionItemInput],
+    visit_source: str,
+) -> None:
+    """
+    HOSPITAL visits only: each medicine and injection must be an active price list row of the same type,
+    so every saved item can be billed. EXTERNAL visits are skipped, because their medicines are never billed.
+    Nothing is written here. Raises 422 with the names that are missing or inactive.
+    """
+    if visit_source != "HOSPITAL" or not items:
+        return
+    wanted: Dict[str, List[str]] = {}
+    for item in items:
+        item_type = _item_type(item)
+        name = _text(item.name)
+        names = wanted.setdefault(item_type, [])
+        if name not in names:
+            names.append(name)
+    missing: List[str] = []
+    for item_type, names in wanted.items():
+        result = await db.execute(
+            select(PriceItem.item_name).where(
+                PriceItem.item_type == item_type,
+                PriceItem.is_active.is_(True),
+                PriceItem.item_name.in_(names),
+            )
+        )
+        found = set(result.scalars().all())
+        missing.extend(f"{name} ({item_type.title()})" for name in names if name not in found)
+    if missing:
+        raise HTTPException(
+            status_code=422,
+            detail=f"Not an active item in the price list: {', '.join(missing)}. Remove them and try again. Nothing was saved.",
+        )
+
+
+
 async def _build_vital_row(db: AsyncSession, payload: VitalsCreate, doctor_name: str) -> PatientVital:
     """
     Checks the patient and the optional admission, then builds the vitals row.
@@ -464,11 +556,13 @@ async def _build_vital_row(db: AsyncSession, payload: VitalsCreate, doctor_name:
     if not mrn:
         raise HTTPException(status_code=422, detail="Patient MRN is required.")
 
+
     profile = (
         await db.execute(select(PatientProfile.mrn).where(PatientProfile.mrn == mrn))
     ).first()
     if profile is None:
         raise HTTPException(status_code=404, detail=f"No patient found for MRN {mrn}. Nothing was saved.")
+
 
     admission_id = _text(payload.admission_id) or None
     if admission_id is not None:
@@ -488,6 +582,7 @@ async def _build_vital_row(db: AsyncSession, payload: VitalsCreate, doctor_name:
                 detail="This admission is closed. Vitals cannot be added. Nothing was saved.",
             )
 
+
     return PatientVital(
         mrn=mrn,
         admission_id=admission_id,
@@ -504,9 +599,11 @@ async def _build_vital_row(db: AsyncSession, payload: VitalsCreate, doctor_name:
     )
 
 
+
 # ---------------------------------------------------------------------------
 # Encounters (consultations)
 # ---------------------------------------------------------------------------
+
 
 
 @router.get("/encounters/patient/{mrn}")
@@ -524,6 +621,7 @@ async def get_patient_encounters(
     return [_encounter_out(e) for e in result.scalars().all()]
 
 
+
 @router.post("/encounters", status_code=status.HTTP_201_CREATED)
 async def create_encounter(
     payload: EncounterCreate,
@@ -532,10 +630,12 @@ async def create_encounter(
 ):
     _require_doctor(current_user)
 
+
     mrn = _text(payload.patient_mrn)
     visit_source = _text(payload.visit_source, "HOSPITAL").upper()
     facility = _text(payload.facility)
     visit_date_input = _text(payload.visit_date)
+
 
     if not mrn:
         raise HTTPException(status_code=422, detail="Patient MRN is required.")
@@ -547,25 +647,25 @@ async def create_encounter(
         if not visit_date_input:
             raise HTTPException(status_code=422, detail="Enter the visit date for the other hospital.")
 
+
     tests = _unique_tests(payload.recommended_tests)
     if visit_source == "EXTERNAL" and tests:
         raise HTTPException(
             status_code=422,
             detail="Lab orders are not created for another hospital visit. Remove the tests and try again.",
         )
-    unknown_tests = [t for t in tests if t not in TEST_MASTER_SET]
-    if unknown_tests:
-        raise HTTPException(
-            status_code=422,
-            detail=f"Unknown test name(s): {', '.join(unknown_tests)}. Choose tests from the test list.",
-        )
+    tests = await resolve_tests(db, tests)
+
 
     _validate_items(payload.prescriptions)
+    await resolve_price_items(db, payload.prescriptions, visit_source)
+
 
     profile_result = await db.execute(select(PatientProfile).where(PatientProfile.mrn == mrn))
     profile = profile_result.scalars().first()
     if profile is None:
         raise HTTPException(status_code=404, detail=f"No patient found for MRN {mrn}.")
+
 
     # Diagnoses and symptoms are checked before any write.
     primary_value = await resolve_diagnosis(db, payload.primary_diagnosis, "primary diagnosis")
@@ -578,6 +678,7 @@ async def create_encounter(
                 detail="The secondary diagnosis must be different from the primary. Nothing was saved.",
             )
     symptom_values = await resolve_symptoms(db, payload.symptoms)
+
 
     token: Optional[OpdQueue] = None
     if visit_source == "HOSPITAL":
@@ -607,12 +708,14 @@ async def create_encounter(
                 detail="A consultation is already saved for this token. Nothing was saved.",
             )
 
+
     doctor_name = _text(current_user.full_name, "Doctor")
     visit_day = visit_date_input or _today()
     facility_value = facility or DEFAULT_FACILITY
     token_id_value = token.id if token is not None else None
     token_number = token.token_number if token is not None else None
     ordered_tests: List[str] = []
+
 
     try:
         encounter = ClinicalEncounter(
@@ -637,6 +740,7 @@ async def create_encounter(
         db.add(encounter)
         await db.flush()  # assigns encounter.id
 
+
         # Only hospital visits feed the active medicine list and the lab orders.
         if visit_source == "HOSPITAL":
             for item in payload.prescriptions:
@@ -659,6 +763,7 @@ async def create_encounter(
                     )
                 )
 
+
             for test in tests:
                 db.add(
                     LabReport(
@@ -676,11 +781,14 @@ async def create_encounter(
                 )
                 ordered_tests.append(test)
 
+
             if token is not None:
                 token.status = "COMPLETED"
 
+
         if payload.first_visit:
             profile.no_prior_visits = True
+
 
         await db.commit()
         await db.refresh(encounter)
@@ -699,6 +807,7 @@ async def create_encounter(
             detail="Could not save the consultation. The token was not closed. Please try again.",
         )
 
+
     if token_number is not None:
         try:
             await ws_manager.broadcast(
@@ -711,12 +820,15 @@ async def create_encounter(
         except Exception:
             logger.warning("WebSocket broadcast failed after encounter %s", encounter.id)
 
+
     return {**_encounter_out(encounter), "orderedTests": ordered_tests}
+
 
 
 # ---------------------------------------------------------------------------
 # Vitals
 # ---------------------------------------------------------------------------
+
 
 
 @router.get("/vitals")
@@ -739,6 +851,7 @@ async def list_vitals(
     return [_row_out(v) for v in result.scalars().all()]
 
 
+
 @router.post("/vitals", status_code=status.HTTP_201_CREATED)
 async def log_vitals(
     payload: VitalsCreate,
@@ -751,6 +864,7 @@ async def log_vitals(
     """
     _require_doctor(current_user)
     doctor_name = _text(current_user.full_name, _text(current_user.username, "Doctor"))
+
 
     try:
         vital = await _build_vital_row(db, payload, doctor_name)
@@ -765,12 +879,15 @@ async def log_vitals(
         logger.exception("Failed to save vitals for MRN %s", payload.patient_mrn)
         raise HTTPException(status_code=500, detail="Could not save vitals. Nothing was saved. Please try again.")
 
+
     return _row_out(vital)
+
 
 
 # ---------------------------------------------------------------------------
 # Prescriptions (standalone)
 # ---------------------------------------------------------------------------
+
 
 
 @router.get("/prescriptions")
@@ -784,6 +901,7 @@ async def list_prescriptions(
     return [_row_out(rx) for rx in result.scalars().all()]
 
 
+
 @router.post("/prescriptions", status_code=status.HTTP_201_CREATED)
 async def add_prescription(
     payload: PrescriptionAdd,
@@ -791,6 +909,7 @@ async def add_prescription(
     current_user: User = Depends(get_current_user),
 ):
     _require_doctor(current_user)
+
 
     encounter = await db.get(ClinicalEncounter, payload.encounter_id)
     if encounter is None:
@@ -801,7 +920,10 @@ async def add_prescription(
             detail="Medicines from another hospital stay in that visit record. They cannot be added to the active list.",
         )
 
+
     _validate_items([payload])
+    await resolve_price_items(db, [payload], "HOSPITAL")
+
 
     rx = Prescription(
         id=f"rx-{uuid.uuid4().hex[:8]}",
@@ -830,6 +952,7 @@ async def add_prescription(
     return _row_out(rx)
 
 
+
 @router.patch("/prescriptions/{rx_id}/taken")
 async def toggle_prescription_taken(
     rx_id: str,
@@ -840,6 +963,7 @@ async def toggle_prescription_taken(
     if rx is None:
         raise HTTPException(status_code=404, detail="Prescription not found.")
     _require_doctor_or_own(current_user, rx.mrn)
+
 
     rx.taken_today = not bool(rx.taken_today)
     try:

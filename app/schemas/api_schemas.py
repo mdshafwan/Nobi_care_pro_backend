@@ -7,6 +7,8 @@ from pydantic.alias_generators import to_camel
 
 
 
+
+
 class CamelModel(BaseModel):
     """
     Base Pydantic Model that automatically maps snake_case (Python)
@@ -22,10 +24,14 @@ class CamelModel(BaseModel):
 
 
 
+
+
 # 1. AUTHENTICATION & USER SCHEMAS
 class LoginRequest(CamelModel):
     username: str
     password: str
+
+
 
 
 
@@ -48,6 +54,8 @@ class UserResponse(CamelModel):
 
 
 
+
+
 class TokenResponse(CamelModel):
     access_token: str
     token_type: str = "bearer"
@@ -61,7 +69,11 @@ class TokenResponse(CamelModel):
 
 
 
+
+
 # 2. SYMPTOM CHECKER & ML SCHEMAS
+
+
 
 
 
@@ -69,6 +81,8 @@ class TokenResponse(CamelModel):
 class LegacyPredictionRequest(BaseModel):
     """Compatible with your original test script: {"symptoms": ["vomiting", "acidity"]}"""
     symptoms: List[str]
+
+
 
 
 
@@ -82,10 +96,14 @@ class LegacyPredictionResponse(BaseModel):
 
 
 
+
+
 class DifferentialItem(CamelModel):
     disease: str
     confidence: float
     concordance_percent: float
+
+
 
 
 
@@ -107,7 +125,11 @@ class DifferentialPredictionResponse(CamelModel):
 
 
 
+
+
 # 3. RECEPTIONIST REQUESTS & OPD QUEUE SCHEMAS
+
+
 
 
 
@@ -126,12 +148,16 @@ class TokenRequestCreate(CamelModel):
 
 
 
+
+
 class TokenRequestApprove(CamelModel):
     doctor_assigned: str
     department: str = "Internal Medicine"
     chamber: str = "Room 302"
     fee: float = 50.0
     priority: Optional[str] = "Routine"
+
+
 
 
 
@@ -156,6 +182,8 @@ class TokenRequestOut(CamelModel):
 
 
 
+
+
 class OpdQueueOut(CamelModel):
     id: str
     token_number: str
@@ -174,8 +202,12 @@ class OpdQueueOut(CamelModel):
 
 
 
+
+
 class QueueStatusUpdate(CamelModel):
     status: str  # WAITING, IN_CONSULTATION, COMPLETED, CANCELLED
+
+
 
 
 
@@ -187,10 +219,14 @@ class QueueStatusUpdate(CamelModel):
 
 
 
+
+
 class PrescriptionItem(CamelModel):
     medication: str
     dosage: str
     duration: str
+
+
 
 
 
@@ -213,6 +249,8 @@ class EncounterCreate(CamelModel):
 
 
 
+
+
 class EncounterOut(CamelModel):
     id: int
     mrn: str
@@ -230,6 +268,8 @@ class EncounterOut(CamelModel):
 
 
 
+
+
 # 5. PATIENT INTAKE (RECEPTION PROVISIONING)
 class PatientIntakeCreate(CamelModel):
     # Required
@@ -237,6 +277,8 @@ class PatientIntakeCreate(CamelModel):
     phone: str
     dob: str  # YYYY-MM-DD. patients.dob is stored as text.
     gender: str
+
+
 
 
 
@@ -249,12 +291,16 @@ class PatientIntakeCreate(CamelModel):
 
 
 
+
+
     # Attendant or relative / partner (optional). Saved on the patient profile.
     # Blank values are treated as not given. For a returning patient, blank values
     # leave the existing profile details unchanged.
     attendant_name: Optional[str] = Field(default=None, max_length=150)
     attendant_relation: Optional[str] = Field(default=None, max_length=50)
     attendant_phone: Optional[str] = Field(default=None, max_length=20)
+
+
 
 
 
@@ -267,6 +313,8 @@ class PatientIntakeCreate(CamelModel):
     is_emergency: bool = False
     priority: str = "Routine"
     payment_method: Optional[str] = None
+
+
 
 
 
@@ -284,6 +332,8 @@ class PatientIntakeCreate(CamelModel):
 
 
 
+
+
     @field_validator("attendant_name", "attendant_relation", "attendant_phone", mode="before")
     @classmethod
     def blank_attendant_to_none(cls, value: Optional[str]) -> Optional[str]:
@@ -291,6 +341,8 @@ class PatientIntakeCreate(CamelModel):
             return None
         cleaned = str(value).strip()
         return cleaned or None
+
+
 
 
 
@@ -303,6 +355,8 @@ class PatientIntakeCreate(CamelModel):
         if len(digits) < 7:
             raise ValueError("attendant phone must have at least 7 digits")
         return value
+
+
 
 
 
@@ -322,13 +376,17 @@ class PatientIntakeResponse(CamelModel):
 
 
 
+
+
 # 6. LAB REPORTS & OCR EXTRACTION SCHEMAS
 class BiomarkerItem(CamelModel):
     analyte: str
-    value: float
-    unit: str
-    ref_range: str
-    status: str  # NORMAL, LOW, HIGH, CRITICAL_LOW, CRITICAL_HIGH
+    value: str  # Text, exactly as printed in the report (e.g. "11.2")
+    unit: str  # Unit as printed, or "Not stated in report"
+    ref_range: str  # Range as printed, or "Not stated in report"
+    status: str  # NORMAL, LOW, HIGH, or "Not stated in report" (when no range is printed)
+
+
 
 
 
@@ -340,10 +398,16 @@ class LabReportOut(CamelModel):
     patient_name: str
     test_name: str
     collection_date: str
-    status: str
+    status: str  # PROCESSING, COMPLETED, FAILED
     biomarkers: List[BiomarkerItem]
-    ai_summary: Optional[str] = None
-    has_critical: bool
+    # Database column is still ai_summary. The response field is named message.
+    # On FAILED, message holds the reason shown to the patient.
+    # ai.py must set this explicitly, because from_attributes will not map the renamed field.
+    message: Optional[str] = None
+    # Full OCR / PDF text, so the page can show what was read.
+    raw_text: Optional[str] = None
+
+
 
 
 
@@ -364,10 +428,14 @@ class HospitalBedOut(CamelModel):
 
 
 
+
+
 class BedAssignRequest(CamelModel):
     bed_id: str
     patient_mrn: str
     patient_name: str
+
+
 
 
 
@@ -387,6 +455,8 @@ class FinancialLedgerOut(CamelModel):
 
 
 
+
+
 # 8. AGENTIC AI COPILOT SCHEMAS
 class AgentChatRequest(CamelModel):
     message: str
@@ -397,7 +467,75 @@ class AgentChatRequest(CamelModel):
 
 
 
+
+
 class AgentChatResponse(CamelModel):
     reply: str
     role_scope: str
     suggested_actions: List[str] = []
+
+
+
+
+
+
+
+# 9. SELF-SERVICE PROFILE & PASSWORD (any logged-in user, own account only)
+# Blank strings become None. auth.py checks which fields each role may save.
+# Field-level rules (required name, email format, gender, phone) are checked in the route
+# so the error text matches the rest of the app.
+class ProfileUpdateRequest(CamelModel):
+    full_name: Optional[str] = Field(default=None, max_length=150)
+    email: Optional[str] = Field(default=None, max_length=150)
+    phone: Optional[str] = Field(default=None, max_length=50)
+    dob: Optional[str] = None
+    gender: Optional[str] = Field(default=None, max_length=20)
+    address: Optional[str] = Field(default=None, max_length=255)
+    attendant_name: Optional[str] = Field(default=None, max_length=150)
+    attendant_relation: Optional[str] = Field(default=None, max_length=50)
+    attendant_phone: Optional[str] = Field(default=None, max_length=20)
+    department: Optional[str] = Field(default=None, max_length=100)
+
+
+
+
+
+    @field_validator(
+        "full_name", "email", "phone", "dob", "gender", "address",
+        "attendant_name", "attendant_relation", "attendant_phone", "department",
+        mode="before",
+    )
+    @classmethod
+    def blank_to_none(cls, value: Optional[str]) -> Optional[str]:
+        if value is None:
+            return None
+        cleaned = str(value).strip()
+        return cleaned or None
+
+
+
+
+
+    @field_validator("dob")
+    @classmethod
+    def validate_dob(cls, value: Optional[str]) -> Optional[str]:
+        if value is None:
+            return None
+        try:
+            parsed = datetime.strptime(value, "%Y-%m-%d").date()
+        except ValueError:
+            raise ValueError("dob must be in YYYY-MM-DD format")
+        if parsed > date.today():
+            raise ValueError("dob cannot be in the future")
+        return value
+
+
+
+
+
+
+
+class PasswordChangeRequest(CamelModel):
+    # Length and matching rules are checked in auth.py so the message is clear.
+    current_password: str = Field(default="", max_length=200)
+    new_password: str = Field(default="", max_length=200)

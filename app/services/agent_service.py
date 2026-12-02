@@ -1,6 +1,12 @@
 import json
+import logging
 from typing import AsyncGenerator, Dict, Any, Optional
+
 from app.core.config import settings
+
+
+logger = logging.getLogger(__name__)
+
 
 ROLE_SYSTEM_PROMPTS = {
     "receptionist": (
@@ -27,75 +33,95 @@ ROLE_SYSTEM_PROMPTS = {
 }
 
 
+NOT_SET_MESSAGE = (
+    "AI chat is not set up for this role yet. Ask the hospital administrator to save a key."
+)
+ERROR_MESSAGE = "The AI assistant could not answer right now. Please try again."
+
+
 class AgentService:
     def _get_system_prompt(self, role: str) -> str:
         return ROLE_SYSTEM_PROMPTS.get(role, ROLE_SYSTEM_PROMPTS["receptionist"])
+
+    def _build_system_prompt(self, role: str, context: Optional[Dict[str, Any]]) -> str:
+        sys_prompt = self._get_system_prompt(role)
+        if context:
+            sys_prompt += f"\nActive Operational Context: {json.dumps(context)}"
+        return sys_prompt
+
+    def _client(self, api_key: str, base_url: Optional[str]):
+        from groq import AsyncGroq
+
+        if base_url:
+            return AsyncGroq(api_key=api_key, base_url=base_url)
+        return AsyncGroq(api_key=api_key)
 
     async def generate_response(
         self,
         message: str,
         role: str,
         context: Optional[Dict[str, Any]] = None,
+        api_key: Optional[str] = None,
+        base_url: Optional[str] = None,
     ) -> str:
-        """Single non-streaming response"""
-        sys_prompt = self._get_system_prompt(role)
-        if context:
-            sys_prompt += f"\nActive Operational Context: {json.dumps(context)}"
+        """Single non-streaming response. The key comes from the admin page, passed in by the caller."""
+        if not api_key:
+            return NOT_SET_MESSAGE
+
+        sys_prompt = self._build_system_prompt(role, context)
 
         try:
-            if settings.LLM_PROVIDER == "groq" and settings.GROQ_API_KEY:
-                from groq import AsyncGroq
-                client = AsyncGroq(api_key=settings.GROQ_API_KEY)
-                resp = await client.chat.completions.create(
-                    model=settings.GROQ_MODEL,
-                    messages=[
-                        {"role": "system", "content": sys_prompt},
-                        {"role": "user", "content": message},
-                    ],
-                    temperature=0.2,
-                )
-                return resp.choices[0].message.content
-        except Exception as e:
-            return f"Agent assistant error: {str(e)}"
-
-        return "Agent assistant is active and operational."
+            client = self._client(api_key, base_url)
+            resp = await client.chat.completions.create(
+                model=settings.GROQ_MODEL,
+                messages=[
+                    {"role": "system", "content": sys_prompt},
+                    {"role": "user", "content": message},
+                ],
+                temperature=0.2,
+            )
+            return resp.choices[0].message.content or ERROR_MESSAGE
+        except Exception:
+            logger.exception("AI chat request failed for role %s", role)
+            return ERROR_MESSAGE
 
     async def stream_response(
         self,
         message: str,
         role: str,
         context: Optional[Dict[str, Any]] = None,
+        api_key: Optional[str] = None,
+        base_url: Optional[str] = None,
     ) -> AsyncGenerator[str, None]:
-        """Server-Sent Events (SSE) token streamer for real-time AI responses"""
-        sys_prompt = self._get_system_prompt(role)
-        if context:
-            sys_prompt += f"\nActive Operational Context: {json.dumps(context)}"
-
-        try:
-            if settings.LLM_PROVIDER == "groq" and settings.GROQ_API_KEY:
-                from groq import AsyncGroq
-                client = AsyncGroq(api_key=settings.GROQ_API_KEY)
-                stream = await client.chat.completions.create(
-                    model=settings.GROQ_MODEL,
-                    messages=[
-                        {"role": "system", "content": sys_prompt},
-                        {"role": "user", "content": message},
-                    ],
-                    temperature=0.2,
-                    stream=True,
-                )
-                async for chunk in stream:
-                    content = chunk.choices[0].delta.content
-                    if content:
-                        yield f"data: {json.dumps({'token': content})}\n\n"
-                yield "data: [DONE]\n\n"
-                return
-        except Exception as e:
-            yield f"data: {json.dumps({'error': str(e)})}\n\n"
+        """Server-Sent Events (SSE) token streamer. The key comes from the admin page, passed in by the caller."""
+        if not api_key:
+            yield f"data: {json.dumps({'error': NOT_SET_MESSAGE})}\n\n"
             yield "data: [DONE]\n\n"
             return
 
-        yield f"data: {json.dumps({'token': 'Streaming completed.'})}\n\n"
+        sys_prompt = self._build_system_prompt(role, context)
+
+        try:
+            client = self._client(api_key, base_url)
+            stream = await client.chat.completions.create(
+                model=settings.GROQ_MODEL,
+                messages=[
+                    {"role": "system", "content": sys_prompt},
+                    {"role": "user", "content": message},
+                ],
+                temperature=0.2,
+                stream=True,
+            )
+            async for chunk in stream:
+                if not chunk.choices:
+                    continue
+                content = chunk.choices[0].delta.content
+                if content:
+                    yield f"data: {json.dumps({'token': content})}\n\n"
+        except Exception:
+            logger.exception("AI chat stream failed for role %s", role)
+            yield f"data: {json.dumps({'error': ERROR_MESSAGE})}\n\n"
+
         yield "data: [DONE]\n\n"
 
 

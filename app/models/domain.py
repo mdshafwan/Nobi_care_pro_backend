@@ -21,7 +21,6 @@ from sqlalchemy.orm import Mapped, mapped_column
 from app.core.database import Base
 
 
-
 def utc_now_naive() -> datetime:
     """
     Current UTC time as a naive datetime.
@@ -31,16 +30,13 @@ def utc_now_naive() -> datetime:
     return datetime.now(timezone.utc).replace(tzinfo=None)
 
 
-
 class User(Base):
     __tablename__ = "users"
-
 
     # Emails are unique regardless of case. Empty emails (NULL) do not collide.
     __table_args__ = (
         Index("uq_users_email_lower", text("lower(email)"), unique=True),
     )
-
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
     staff_or_mrn_id: Mapped[str] = mapped_column(String(50), unique=True, index=True)
@@ -59,10 +55,8 @@ class User(Base):
     created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow)
 
 
-
 class PatientProfile(Base):
     __tablename__ = "patients"
-
 
     mrn: Mapped[str] = mapped_column(String(50), primary_key=True, index=True)
     user_id: Mapped[Optional[int]] = mapped_column(Integer, ForeignKey("users.id"), nullable=True)
@@ -83,10 +77,8 @@ class PatientProfile(Base):
     created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow)
 
 
-
 class TokenRequest(Base):
     __tablename__ = "token_requests"
-
 
     id: Mapped[str] = mapped_column(String(50), primary_key=True)
     mrn: Mapped[str] = mapped_column(String(50), index=True)
@@ -104,10 +96,8 @@ class TokenRequest(Base):
     created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow)
 
 
-
 class OpdQueue(Base):
     __tablename__ = "opd_queue"
-
 
     id: Mapped[str] = mapped_column(String(50), primary_key=True)
     token_number: Mapped[str] = mapped_column(String(30), index=True)
@@ -124,10 +114,8 @@ class OpdQueue(Base):
     created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow)
 
 
-
 class ClinicalEncounter(Base):
     __tablename__ = "encounters"
-
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
     mrn: Mapped[str] = mapped_column(String(50), index=True)
@@ -158,7 +146,6 @@ class ClinicalEncounter(Base):
     created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow)
 
 
-
 class PatientVital(Base):
     """
     One vitals reading. Recorded by a doctor during a consultation, at admission, or on the ward.
@@ -167,9 +154,7 @@ class PatientVital(Base):
     blood_sugar_type is FASTING or RANDOM.
     """
 
-
     __tablename__ = "patient_vitals"
-
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
     mrn: Mapped[str] = mapped_column(String(50), index=True)
@@ -189,10 +174,8 @@ class PatientVital(Base):
     recorded_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow)
 
 
-
 class Prescription(Base):
     __tablename__ = "prescriptions"
-
 
     id: Mapped[str] = mapped_column(String(50), primary_key=True)
     mrn: Mapped[str] = mapped_column(String(50), index=True)
@@ -211,7 +194,6 @@ class Prescription(Base):
     created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow)
 
 
-
 class HospitalWard(Base):
     """
     A ward that holds beds. A ward with no beds can exist.
@@ -219,24 +201,19 @@ class HospitalWard(Base):
     Beds still store the ward name as text, so admissions keep their own copy of the ward name.
     """
 
-
     __tablename__ = "hospital_wards"
-
 
     __table_args__ = (
         Index("uq_hospital_wards_name_lower", text("lower(name)"), unique=True),
     )
-
 
     id: Mapped[str] = mapped_column(String(50), primary_key=True)
     name: Mapped[str] = mapped_column(String(100))
     created_at: Mapped[datetime] = mapped_column(DateTime, default=utc_now_naive)
 
 
-
 class HospitalBed(Base):
     __tablename__ = "hospital_beds"
-
 
     id: Mapped[str] = mapped_column(String(50), primary_key=True)
     ward_name: Mapped[str] = mapped_column(String(100))
@@ -248,10 +225,8 @@ class HospitalBed(Base):
     daily_rate: Mapped[float] = mapped_column(Float, default=150.0)
 
 
-
 class InpatientAdmission(Base):
     __tablename__ = "admissions"
-
 
     # Only one active admission per bed, and only one active admission per patient.
     # The database enforces both, even if two requests race.
@@ -269,7 +244,6 @@ class InpatientAdmission(Base):
             postgresql_where=text("is_active = true"),
         ),
     )
-
 
     id: Mapped[str] = mapped_column(String(50), primary_key=True)
     mrn: Mapped[str] = mapped_column(String(50), index=True)
@@ -291,10 +265,8 @@ class InpatientAdmission(Base):
     bill_settled_by: Mapped[Optional[str]] = mapped_column(String(150), nullable=True)
 
 
-
 class LabReport(Base):
     __tablename__ = "lab_reports"
-
 
     id: Mapped[str] = mapped_column(String(50), primary_key=True)
     mrn: Mapped[str] = mapped_column(String(50), index=True)
@@ -307,10 +279,13 @@ class LabReport(Base):
     file_path: Mapped[str] = mapped_column(String(255))
     status: Mapped[str] = mapped_column(String(30), default="PROCESSING")
     biomarkers: Mapped[List[Dict[str, Any]]] = mapped_column(JSON, default=list)
+    # On FAILED, this holds the reason shown to the patient. The response field is named message.
     ai_summary: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
+    # Full OCR / PDF text, so the page can show what was read.
+    raw_text: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
+    # Kept in the database. Not returned to the page any more.
     has_critical: Mapped[bool] = mapped_column(Boolean, default=False)
     created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow)
-
 
 
 class PaymentMethodMaster(Base):
@@ -321,9 +296,7 @@ class PaymentMethodMaster(Base):
     reference_label: the name of that reference on screen.
     """
 
-
     __tablename__ = "payment_methods"
-
 
     code: Mapped[str] = mapped_column(String(20), primary_key=True)
     label: Mapped[str] = mapped_column(String(50))
@@ -333,7 +306,6 @@ class PaymentMethodMaster(Base):
     sort_order: Mapped[int] = mapped_column(Integer, default=0)
 
 
-
 class PaymentTypeMaster(Base):
     """
     Payment types under one payment method. Card can have many types
@@ -341,14 +313,11 @@ class PaymentTypeMaster(Base):
     A method with no active types takes no type (Cash, Cheque).
     """
 
-
     __tablename__ = "payment_types"
-
 
     __table_args__ = (
         UniqueConstraint("method_code", "label", name="uq_payment_type_per_method"),
     )
-
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
     method_code: Mapped[str] = mapped_column(String(20), ForeignKey("payment_methods.code"), index=True)
@@ -357,10 +326,8 @@ class PaymentTypeMaster(Base):
     sort_order: Mapped[int] = mapped_column(Integer, default=0)
 
 
-
 class FinancialLedger(Base):
     __tablename__ = "financial_ledger"
-
 
     id: Mapped[str] = mapped_column(String(50), primary_key=True)
     mrn: Mapped[str] = mapped_column(String(50), index=True)
@@ -391,10 +358,8 @@ class FinancialLedger(Base):
     created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow)
 
 
-
 class AuditLog(Base):
     __tablename__ = "audit_logs"
-
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
     actor_id: Mapped[str] = mapped_column(String(50))
@@ -404,18 +369,14 @@ class AuditLog(Base):
     timestamp: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow)
 
 
-
 class PriceItem(Base):
     """Charge per unit for medicines, injections, IV fluids and tests. Edited without code changes."""
 
-
     __tablename__ = "price_list"
-
 
     __table_args__ = (
         UniqueConstraint("item_type", "item_name", name="uq_price_item"),
     )
-
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
     item_type: Mapped[str] = mapped_column(String(20), index=True)  # MEDICINE, INJECTION, IV_FLUID, TEST
@@ -426,21 +387,17 @@ class PriceItem(Base):
     updated_at: Mapped[datetime] = mapped_column(DateTime, default=utc_now_naive)
 
 
-
 class AdmissionOrder(Base):
     """
     One row per order on an admission. Orders are stopped, never deleted.
     The charge is saved with the order. unit_price is copied at order time,
     so later price changes do not change past bills.
 
-
     billing_removed marks a line the receptionist took off the bill (returned, not taken,
     or brought from outside). The row stays. Removal does not change the order status.
     """
 
-
     __tablename__ = "admission_orders"
-
 
     id: Mapped[str] = mapped_column(String(50), primary_key=True)
     admission_id: Mapped[str] = mapped_column(String(50), ForeignKey("admissions.id"), index=True)
@@ -471,7 +428,6 @@ class AdmissionOrder(Base):
     billing_removed_reason: Mapped[Optional[str]] = mapped_column(String(255), nullable=True)
 
 
-
 class DiseaseMaster(Base):
     """
     Diseases from the symptom checker dataset (41 rows).
@@ -479,14 +435,11 @@ class DiseaseMaster(Base):
     icd10_code stays empty until a person has verified it. Only diseases with a code can be picked as a diagnosis.
     """
 
-
     __tablename__ = "disease_master"
-
 
     __table_args__ = (
         UniqueConstraint("original_name", name="uq_disease_original_name"),
     )
-
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
     original_name: Mapped[str] = mapped_column(String(150))
@@ -499,21 +452,17 @@ class DiseaseMaster(Base):
     is_active: Mapped[bool] = mapped_column(Boolean, default=True)
 
 
-
 class SymptomMaster(Base):
     """
     Symptoms from the symptom checker dataset header row.
     original_name is kept exactly as the checker's model uses it. display_name is cleaned for screens.
     """
 
-
     __tablename__ = "symptom_master"
-
 
     __table_args__ = (
         UniqueConstraint("original_name", name="uq_symptom_original_name"),
     )
-
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
     original_name: Mapped[str] = mapped_column(String(150))

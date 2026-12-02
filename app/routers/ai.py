@@ -1,15 +1,23 @@
+import logging
 import os
 import shutil
+from datetime import datetime
 from typing import List, Optional
+
+
 from fastapi import APIRouter, Depends, HTTPException, UploadFile, File, Form, BackgroundTasks
+from fastapi.concurrency import run_in_threadpool
 from fastapi.responses import StreamingResponse
 from sqlalchemy.ext.asyncio import AsyncSession
-from sqlalchemy import select
+from sqlalchemy import func, select
+
+
 
 from app.core.config import settings
 from app.core.database import get_db
 from app.core.security import get_current_user, require_roles
-from app.models.domain import User, LabReport
+from app.models.domain import User, LabReport, utc_now_naive
+from app.models.symptom_check import SymptomCheck
 from app.schemas.api_schemas import (
     LegacyPredictionRequest,
     LegacyPredictionResponse,
@@ -23,7 +31,14 @@ from app.services.ocr_service import ocr_service
 from app.services.agent_service import agent_service
 from app.utils.helpers import get_current_date_str
 
+
+
+logger = logging.getLogger(__name__)
+
+
 router = APIRouter(tags=["AI Engine, OCR & Agentic Copilot"])
+
+
 
 
 # ==========================================
@@ -35,6 +50,8 @@ def legacy_predict(data: LegacyPredictionRequest):
     return ml_service.predict_legacy(data.symptoms)
 
 
+
+
 # ==========================================
 # 2. ENHANCED DIFFERENTIAL DIAGNOSIS (STRICTLY PATIENT ONLY)
 # ==========================================
@@ -43,16 +60,47 @@ def legacy_predict(data: LegacyPredictionRequest):
     response_model=DifferentialPredictionResponse,
     dependencies=[Depends(require_roles(["patient"]))],
 )
-def predict_differential(
+async def predict_differential(
     data: LegacyPredictionRequest,
     current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
 ):
     """
     STRICT PATIENT SELF-TRIAGE:
     Only logged-in patients can run the 132-indicator symptom differential
     to calculate their ESI Acuity level before requesting an OPD token.
+    Each real result is counted in symptom_checks (result only, no symptom list).
     """
-    return ml_service.predict_differential(data.symptoms)
+    # Copy the user's values into plain variables before any database work.
+    # A failed commit expires the ORM user object, so it must not be read later.
+    saved_mrn = current_user.staff_or_mrn_id
+    saved_user_id = str(current_user.id)
+
+
+    # The model call is CPU work, so it runs off the event loop.
+    result = await run_in_threadpool(ml_service.predict_differential, data.symptoms)
+
+
+    # Save only a real result. The "System Initializing" reply has no differentials.
+    if result.get("topDifferentials"):
+        try:
+            db.add(
+                SymptomCheck(
+                    mrn=saved_mrn,
+                    patient_user_id=saved_user_id,
+                    top_disease=str(result.get("disease", ""))[:150],
+                    esi_level=str(result.get("esiLevel", ""))[:20],
+                )
+            )
+            await db.commit()
+        except Exception:
+            await db.rollback()
+            logger.exception("Could not save symptom check for %s", saved_mrn)
+
+
+    return result
+
+
 
 
 # ==========================================
@@ -67,9 +115,13 @@ async def process_lab_ocr_background(report_id: str, file_path: str):
         if not report:
             return
 
+
+
         try:
             raw_text = ocr_service.extract_text_from_file(file_path)
             structured = await ocr_service.parse_biomarkers_with_llm(raw_text)
+
+
 
             report.test_name = structured.get("testName", "Diagnostic Panel")
             report.collection_date = structured.get("collectionDate", get_current_date_str())
@@ -81,7 +133,11 @@ async def process_lab_ocr_background(report_id: str, file_path: str):
             report.status = "FAILED"
             report.ai_summary = f"Extraction failed: {str(e)}"
 
+
+
         await db.commit()
+
+
 
 
 @router.post("/api/ai/lab-upload", response_model=LabReportOut)
@@ -99,8 +155,12 @@ async def upload_lab_report(
     saved_filename = f"{report_id}{file_ext}"
     saved_path = os.path.join(settings.UPLOAD_DIR, saved_filename)
 
+
+
     with open(saved_path, "wb") as buffer:
         shutil.copyfileobj(file.file, buffer)
+
+
 
     new_report = LabReport(
         id=report_id,
@@ -117,10 +177,16 @@ async def upload_lab_report(
     await db.commit()
     await db.refresh(new_report)
 
+
+
     # Schedule background OCR & LLM processing without blocking the API
     background_tasks.add_task(process_lab_ocr_background, report_id, saved_path)
 
+
+
     return new_report
+
+
 
 
 @router.get("/api/ai/lab-reports/{mrn}", response_model=List[LabReportOut])
@@ -138,6 +204,100 @@ async def get_patient_lab_reports(
     return result.scalars().all()
 
 
+
+
+# ==========================================
+# 3b. AI USAGE SUMMARY FOR ADMIN ANALYTICS
+# ==========================================
+def _last_six_months(now: datetime):
+    """Returns (year, month) pairs for the last six months, oldest first."""
+    months = []
+    year, month = now.year, now.month
+    for back in range(5, -1, -1):
+        m = month - back
+        y = year
+        while m <= 0:
+            m += 12
+            y -= 1
+        months.append((y, m))
+    return months
+
+
+
+@router.get("/api/ai/admin-summary", dependencies=[Depends(require_roles(["admin"]))])
+async def get_ai_admin_summary(
+    db: AsyncSession = Depends(get_db),
+):
+    """
+    Real AI usage counts for the admin analytics page.
+    - symptomChecksTotal: differential checks saved for logged-in patients.
+    - ocrReportsTotal: uploaded lab reports whose OCR finished (status COMPLETED).
+    - monthly: the last 6 months, oldest first. Anonymous /predict checks are not counted.
+    """
+    months = _last_six_months(utc_now_naive())
+    start_year, start_month = months[0]
+    window_start = datetime(start_year, start_month, 1)
+
+
+    total_checks_res = await db.execute(select(func.count(SymptomCheck.id)))
+    symptom_total = total_checks_res.scalar() or 0
+
+
+    ocr_filter = (
+        LabReport.file_path.isnot(None),
+        func.upper(LabReport.status) == "COMPLETED",
+    )
+
+
+    total_ocr_res = await db.execute(select(func.count(LabReport.id)).where(*ocr_filter))
+    ocr_total = total_ocr_res.scalar() or 0
+
+
+    recent_checks_res = await db.execute(
+        select(SymptomCheck.created_at).where(SymptomCheck.created_at >= window_start)
+    )
+    recent_ocr_res = await db.execute(
+        select(LabReport.created_at).where(*ocr_filter, LabReport.created_at >= window_start)
+    )
+
+
+    check_counts = {}
+    for (created,) in recent_checks_res.all():
+        if created is None:
+            continue
+        key = (created.year, created.month)
+        check_counts[key] = check_counts.get(key, 0) + 1
+
+
+    ocr_counts = {}
+    for (created,) in recent_ocr_res.all():
+        if created is None:
+            continue
+        key = (created.year, created.month)
+        ocr_counts[key] = ocr_counts.get(key, 0) + 1
+
+
+    monthly = [
+        {
+            "month": datetime(y, m, 1).strftime("%b %Y"),
+            "monthKey": f"{y:04d}-{m:02d}",
+            "symptomChecks": check_counts.get((y, m), 0),
+            "ocrReports": ocr_counts.get((y, m), 0),
+        }
+        for (y, m) in months
+    ]
+
+
+    return {
+        "symptomChecksTotal": symptom_total,
+        "ocrReportsTotal": ocr_total,
+        "hasData": symptom_total > 0 or ocr_total > 0,
+        "monthly": monthly,
+    }
+
+
+
+
 # ==========================================
 # 4. AGENTIC AI COPILOT (Groq / LLM)
 # ==========================================
@@ -151,12 +311,16 @@ async def agent_chat(
     if req.patient_mrn:
         context["patientMrn"] = req.patient_mrn
 
+
+
     reply = await agent_service.generate_response(
         message=req.message,
         role=current_user.role,
         context=context,
     )
     return AgentChatResponse(reply=reply, role_scope=current_user.role)
+
+
 
 
 @router.get("/api/ai/chat/stream")
@@ -169,6 +333,8 @@ async def agent_chat_stream(
     context = {"userRole": current_user.role}
     if mrn:
         context["patientMrn"] = mrn
+
+
 
     return StreamingResponse(
         agent_service.stream_response(

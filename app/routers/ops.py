@@ -1354,8 +1354,8 @@ async def get_doctors_on_duty(
             "department": doc.department or DEFAULT_DEPARTMENT,
             "chamber": getattr(doc, "chamber", "Room 302") or "Room 302",
             "room": getattr(doc, "chamber", "Room 302") or "Room 302",
-            "fee": _value_or(getattr(doc, "opd_fee", None), 50.0),
-            "consultationFee": _value_or(getattr(doc, "opd_fee", None), 50.0),
+            "fee": getattr(doc, "opd_fee", None),
+            "consultationFee": getattr(doc, "opd_fee", None),
             "status": "Available" if getattr(doc, "is_on_duty", True) else "Off Duty",
         }
         for doc in doctors

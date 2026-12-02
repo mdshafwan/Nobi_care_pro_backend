@@ -41,7 +41,7 @@ class UserResponse(CamelModel):
     phone: Optional[str] = None
     department: Optional[str] = None
     chamber: Optional[str] = None
-    opd_fee: Optional[float] = 50.0
+    opd_fee: Optional[float] = None
     is_on_duty: Optional[bool] = True
 
 

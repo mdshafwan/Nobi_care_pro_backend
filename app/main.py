@@ -4,13 +4,9 @@ import logging
 import os
 from contextlib import asynccontextmanager
 
-
-
 from fastapi import FastAPI, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.staticfiles import StaticFiles
-
-
 
 from app.core.config import settings
 from app.core.database import AsyncSessionLocal, init_db
@@ -32,17 +28,13 @@ from app.routers.price_masters import router as price_masters_router  # NEW (adm
 from app.routers.disease_symptom_masters import router as clinical_masters_router  # NEW (admin diseases and symptoms)
 from app.routers.custom_billing import router as custom_billing_router  # NEW (admin custom billing list)
 from app.routers.ledger_manual import router as ledger_manual_router  # NEW (admin manual ledger entries)
+from app.routers.staff_users import router as staff_users_router  # NEW (admin staff and patient accounts)
 from app.services.care_cleanup import run_care_cleanup       # NEW
-
-
 
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger("nobicare.main")
 
-
-
 CARE_CLEANUP_INTERVAL_SECONDS = 60 * 60  # once per hour
-
 
 
 async def _care_cleanup_loop() -> None:
@@ -58,7 +50,6 @@ async def _care_cleanup_loop() -> None:
         await asyncio.sleep(CARE_CLEANUP_INTERVAL_SECONDS)
 
 
-
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     # Startup: Initialize DB schema & pgvector extension
@@ -66,23 +57,15 @@ async def lifespan(app: FastAPI):
     await init_db()
     print("✅ Database tables and extensions verified.")
 
-
-
     # NEW: create ward rows for any bed ward names that do not have one yet (safe to rerun)
     async with AsyncSessionLocal() as session:
         created_wards = await backfill_wards_from_beds(session)
     print(f"🏥 Ward backfill complete. New wards created: {created_wards}")
 
-
-
     cleanup_task = asyncio.create_task(_care_cleanup_loop())
     print("🧹 Care message cleanup scheduled (hourly).")
 
-
-
     yield
-
-
 
     # Shutdown logic
     cleanup_task.cancel()
@@ -91,14 +74,12 @@ async def lifespan(app: FastAPI):
     print("🛑 Shutting down backend gracefully...")
 
 
-
 app = FastAPI(
     title=settings.PROJECT_NAME,
     description="Enterprise Hospital Information System with Clinical AI CDSS & Real-time Live OPD Queue",
     version="1.0.0",
     lifespan=lifespan,
 )
-
 
 
 # ==========================================
@@ -119,11 +100,9 @@ app.add_middleware(
 )
 
 
-
 # Mount local uploads directory for static file access
 if hasattr(settings, "UPLOAD_DIR") and os.path.exists(settings.UPLOAD_DIR):
     app.mount("/storage/uploads", StaticFiles(directory=settings.UPLOAD_DIR), name="uploads")
-
 
 
 # ==========================================
@@ -144,7 +123,7 @@ app.include_router(price_masters_router)    # NEW (admin price list masters)
 app.include_router(clinical_masters_router) # NEW (admin diseases and symptoms)
 app.include_router(custom_billing_router)   # NEW (admin custom billing list)
 app.include_router(ledger_manual_router)    # NEW (admin manual ledger entries)
-
+app.include_router(staff_users_router)      # NEW (admin staff and patient accounts)
 
 
 # ==========================================
@@ -162,7 +141,6 @@ async def websocket_queue_endpoint(websocket: WebSocket):
         ws_manager.disconnect(websocket, channel="queue")
 
 
-
 @app.websocket("/ws/triage")
 async def websocket_triage_endpoint(websocket: WebSocket):
     """High-acuity emergency alerts (ESI-1 / ESI-2) for doctor dashboards"""
@@ -172,7 +150,6 @@ async def websocket_triage_endpoint(websocket: WebSocket):
             await websocket.receive_text()
     except WebSocketDisconnect:
         ws_manager.disconnect(websocket, channel="triage")
-
 
 
 # ==========================================

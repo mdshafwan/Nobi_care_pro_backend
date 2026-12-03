@@ -1,8 +1,6 @@
 """
 Care messages: OPD threads, ward threads and direct staff threads.
 
-
-
 Access is checked per thread on every request.
 Read rule:
 - A staff message in a patient thread is viewed when the patient opens it.
@@ -15,13 +13,11 @@ from dataclasses import dataclass
 from typing import Optional
 
 
-
 from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel, ConfigDict, Field, field_validator
-from sqlalchemy import select
+from sqlalchemy import delete, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
-
 
 
 from app.core.database import get_db
@@ -34,27 +30,31 @@ from app.models.care import (
     utc_now_naive,
     visible_message_clause,
 )
-from app.models.domain import InpatientAdmission, OpdQueue, PatientProfile, User
-
+from app.models.domain import AuditLog, InpatientAdmission, OpdQueue, PatientProfile, User
 
 
 router = APIRouter(prefix="/api/care", tags=["Care Messages"])
 
 
-
-ADMIN_ROLES = {"admin", "super_admin", "superadmin"}
-STAFF_ROLES = {"receptionist", "doctor"} | ADMIN_ROLES
+# Four roles only. Super admin is removed.
+STAFF_ROLES = {"receptionist", "doctor", "admin"}
 STAFF_GATE = sorted(STAFF_ROLES)
 ALL_GATE = sorted(STAFF_ROLES | {"patient"})
+# Only front desk and admin may delete closed patient conversations.
+DELETE_GATE = sorted({"receptionist", "admin"})
 
 
+# Who may open a direct staff channel with whom. Symmetric by design.
+DIRECT_RULES: dict[str, set[str]] = {
+    "receptionist": {"doctor", "admin"},
+    "doctor": {"receptionist", "admin"},
+    "admin": {"doctor", "receptionist"},
+}
 
 
 class MessageIn(BaseModel):
     model_config = ConfigDict(extra="forbid")
     body: str = Field(min_length=1, max_length=1000)
-
-
 
     @field_validator("body")
     @classmethod
@@ -65,13 +65,9 @@ class MessageIn(BaseModel):
         return cleaned
 
 
-
-
 class StaffThreadIn(BaseModel):
     model_config = ConfigDict(extra="forbid")
     recipient_user_id: int
-
-
 
 
 @dataclass(frozen=True)
@@ -83,34 +79,33 @@ class Viewer:
     mrn: Optional[str]
 
 
+@dataclass(frozen=True)
+class People:
+    """Names and roles needed to label threads. Loaded once per request."""
+    patients: dict  # mrn -> full name
+    users: dict     # user id -> {"full_name", "role", "staff_or_mrn_id"}
 
 
 def _norm(raw) -> str:
     return (raw or "").lower().strip()
 
 
-
-
 def _same_name(a, b) -> bool:
     return bool(a) and bool(b) and a.strip().lower() == b.strip().lower()
-
-
 
 
 def _side(sender_role: str) -> str:
     return "patient" if sender_role == "patient" else "staff"
 
 
-
-
 def _direct_allowed(role_a: str, role_b: str) -> bool:
-    if role_a not in STAFF_ROLES or role_b not in STAFF_ROLES:
-        return False
-    if role_a in ADMIN_ROLES or role_b in ADMIN_ROLES:
-        return True
-    return role_a == role_b  # doctor-doctor, receptionist-receptionist
+    return role_b in DIRECT_RULES.get(role_a, set())
 
 
+def _other_participant(thread, my_id: int) -> Optional[int]:
+    if thread.staff_a_user_id == my_id:
+        return thread.staff_b_user_id
+    return thread.staff_a_user_id
 
 
 def _token_for(tokens: dict[str, OpdQueue], thread: CareThread) -> Optional[OpdQueue]:
@@ -120,8 +115,6 @@ def _token_for(tokens: dict[str, OpdQueue], thread: CareThread) -> Optional[OpdQ
     return tokens.get(key)
 
 
-
-
 def _admission_for(admissions: dict[str, InpatientAdmission], thread: CareThread) -> Optional[InpatientAdmission]:
     key = thread.admission_id
     if not key:
@@ -129,22 +122,10 @@ def _admission_for(admissions: dict[str, InpatientAdmission], thread: CareThread
     return admissions.get(key)
 
 
-
-
-def _patient_label(patient_names: dict[str, Optional[str]], mrn: Optional[str]) -> str:
+def _patient_label(people: People, mrn: Optional[str]) -> str:
     if not mrn:
         return ""
-    return patient_names.get(mrn) or mrn
-
-
-
-
-def _user_label(user_names: dict[int, Optional[str]], user_id: Optional[int]) -> str:
-    if user_id is None:
-        return "Staff"
-    return user_names.get(user_id) or "Staff"
-
-
+    return people.patients.get(mrn) or mrn
 
 
 async def _viewer(db: AsyncSession, user: User) -> Viewer:
@@ -154,8 +135,6 @@ async def _viewer(db: AsyncSession, user: User) -> Viewer:
         result = await db.execute(select(PatientProfile.mrn).where(PatientProfile.user_id == user.id))
         mrn = result.scalars().first()
     return Viewer(id=user.id, role=role, name=user.full_name or "", mrn=mrn)
-
-
 
 
 async def _tokens_and_admissions(
@@ -175,43 +154,48 @@ async def _tokens_and_admissions(
     return tokens, admissions
 
 
-
-
-async def _names_for(
-    db: AsyncSession,
-    threads,
-) -> tuple[dict[str, Optional[str]], dict[int, Optional[str]]]:
+async def _people_for(db: AsyncSession, threads) -> People:
     mrns = [t.patient_mrn for t in threads if t.patient_mrn]
     user_ids = [uid for t in threads for uid in (t.staff_a_user_id, t.staff_b_user_id) if uid]
-    patient_names: dict[str, Optional[str]] = {}
-    user_names: dict[int, Optional[str]] = {}
+    patients: dict = {}
+    users: dict = {}
     if mrns:
         rows = await db.execute(
             select(PatientProfile.mrn, PatientProfile.full_name).where(PatientProfile.mrn.in_(mrns))
         )
-        patient_names = {mrn: name for mrn, name in rows.all()}
+        patients = {mrn: name for mrn, name in rows.all()}
     if user_ids:
-        rows = await db.execute(select(User.id, User.full_name).where(User.id.in_(user_ids)))
-        user_names = {uid: name for uid, name in rows.all()}
-    return patient_names, user_names
+        rows = await db.execute(
+            select(User.id, User.full_name, User.role, User.staff_or_mrn_id).where(User.id.in_(user_ids))
+        )
+        users = {
+            uid: {
+                "full_name": name or "",
+                "role": _norm(role),
+                "staff_or_mrn_id": sid or "",
+            }
+            for uid, name, role, sid in rows.all()
+        }
+    return People(patients=patients, users=users)
 
 
-
-
-def _can_see(thread, token, me: Viewer) -> bool:
+def _can_see(thread, token, admission, me: Viewer, people: People) -> bool:
     if thread.thread_type == "STAFF":
-        return me.id in (thread.staff_a_user_id, thread.staff_b_user_id)
+        if me.id not in (thread.staff_a_user_id, thread.staff_b_user_id):
+            return False
+        other = people.users.get(_other_participant(thread, me.id))
+        return other is not None and _direct_allowed(me.role, other["role"])
     if me.role == "patient":
         return bool(me.mrn) and thread.patient_mrn == me.mrn
     if me.role == "receptionist":
-        return thread.thread_type == "OPD"
+        return True  # front desk sees every OPD and ward thread
     if me.role == "doctor":
+        if thread.thread_type == "OPD":
+            return token is not None and _same_name(token.doctor_name, me.name)
         if thread.thread_type == "WARD":
-            return True
-        return token is not None and _same_name(token.doctor_name, me.name)
-    return False  # admin and super admin: direct staff threads only
-
-
+            return admission is not None and _same_name(admission.attending_physician, me.name)
+        return False
+    return False  # admin: direct staff threads only
 
 
 async def _ensure_threads_for(db: AsyncSession, me: Viewer) -> None:
@@ -221,11 +205,7 @@ async def _ensure_threads_for(db: AsyncSession, me: Viewer) -> None:
     if me.role == "patient" and not me.mrn:
         return
 
-
-
     added = False
-
-
 
     token_stmt = select(OpdQueue).where(OpdQueue.status != "COMPLETED")
     if me.role == "patient":
@@ -243,24 +223,21 @@ async def _ensure_threads_for(db: AsyncSession, me: Viewer) -> None:
             ))
             added = True
 
-
-
-    if me.role in ("doctor", "patient"):
-        adm_stmt = select(InpatientAdmission).where(InpatientAdmission.is_active.is_(True))
-        if me.role == "patient":
-            adm_stmt = adm_stmt.where(InpatientAdmission.mrn == me.mrn)
-        for adm in (await db.execute(adm_stmt)).scalars().all():
-            found = await db.execute(select(CareThread.id).where(CareThread.admission_id == adm.id))
-            if found.first() is None:
-                db.add(CareThread(
-                    thread_type="WARD",
-                    admission_id=adm.id,
-                    patient_mrn=adm.mrn,
-                    last_activity_at=utc_now_naive(),
-                ))
-                added = True
-
-
+    adm_stmt = select(InpatientAdmission).where(InpatientAdmission.is_active.is_(True))
+    if me.role == "patient":
+        adm_stmt = adm_stmt.where(InpatientAdmission.mrn == me.mrn)
+    for adm in (await db.execute(adm_stmt)).scalars().all():
+        if me.role == "doctor" and not _same_name(adm.attending_physician, me.name):
+            continue
+        found = await db.execute(select(CareThread.id).where(CareThread.admission_id == adm.id))
+        if found.first() is None:
+            db.add(CareThread(
+                thread_type="WARD",
+                admission_id=adm.id,
+                patient_mrn=adm.mrn,
+                last_activity_at=utc_now_naive(),
+            ))
+            added = True
 
     if added:
         try:
@@ -270,8 +247,6 @@ async def _ensure_threads_for(db: AsyncSession, me: Viewer) -> None:
             await db.rollback()
 
 
-
-
 async def _load_visible_thread(db: AsyncSession, thread_id: int, me: Viewer):
     thread = await db.get(CareThread, thread_id)
     if thread is None:
@@ -279,44 +254,45 @@ async def _load_visible_thread(db: AsyncSession, thread_id: int, me: Viewer):
     tokens, admissions = await _tokens_and_admissions(db, [thread])
     token = _token_for(tokens, thread)
     admission = _admission_for(admissions, thread)
-    if not _can_see(thread, token, me):
+    people = await _people_for(db, [thread])
+    if not _can_see(thread, token, admission, me, people):
         raise HTTPException(status_code=403, detail="You do not have access to this conversation.")
-    return thread, token, admission
-
-
+    return thread, token, admission, people
 
 
 def _iso(dt) -> Optional[str]:
     return dt.isoformat() if dt else None
 
 
-
-
-def _thread_out(thread, token, admission, viewer_id, patient_names, user_names) -> dict:
+def _thread_out(thread, token, admission, viewer_id: int, people: People) -> dict:
     if thread.thread_type == "OPD":
-        title = _patient_label(patient_names, thread.patient_mrn)
+        title = _patient_label(people, thread.patient_mrn)
+        title_id = thread.patient_mrn or ""
+        title_role = "patient"
         subtitle = f"OPD • {token.department} • Token {token.token_number}" if token else "OPD"
     elif thread.thread_type == "WARD":
-        title = _patient_label(patient_names, thread.patient_mrn)
+        title = _patient_label(people, thread.patient_mrn)
+        title_id = thread.patient_mrn or ""
+        title_role = "patient"
         subtitle = f"{admission.ward} • {admission.bed_number}" if admission else "Ward"
     else:
-        other_id = thread.staff_b_user_id if thread.staff_a_user_id == viewer_id else thread.staff_a_user_id
-        title = _user_label(user_names, other_id)
+        other = people.users.get(_other_participant(thread, viewer_id)) or {}
+        title = other.get("full_name") or "Staff"
+        title_id = other.get("staff_or_mrn_id", "")
+        title_role = other.get("role", "")
         subtitle = "Direct staff channel"
-
-
 
     return {
         "id": thread.id,
         "thread_type": thread.thread_type,
         "patient_mrn": thread.patient_mrn,
         "title": title,
+        "title_id": title_id,
+        "title_role": title_role,
         "subtitle": subtitle,
         "is_closed": thread_is_closed(thread, token, admission),
         "last_activity_at": _iso(thread.last_activity_at),
     }
-
-
 
 
 def _message_out(msg: CareMessage, viewer_id: int) -> dict:
@@ -332,8 +308,6 @@ def _message_out(msg: CareMessage, viewer_id: int) -> dict:
     }
 
 
-
-
 @router.get("/threads")
 async def list_threads(
     db: AsyncSession = Depends(get_db),
@@ -342,33 +316,26 @@ async def list_threads(
     me = await _viewer(db, current_user)
     await _ensure_threads_for(db, me)
 
-
-
     threads = (
         await db.execute(select(CareThread).order_by(CareThread.last_activity_at.desc()))
     ).scalars().all()
     tokens, admissions = await _tokens_and_admissions(db, threads)
-
-
+    people = await _people_for(db, threads)
 
     visible = [
         t for t in threads
-        if _can_see(t, _token_for(tokens, t), me)
+        if _can_see(t, _token_for(tokens, t), _admission_for(admissions, t), me, people)
     ]
-    patient_names, user_names = await _names_for(db, visible)
     return [
         _thread_out(
             t,
             _token_for(tokens, t),
             _admission_for(admissions, t),
             me.id,
-            patient_names,
-            user_names,
+            people,
         )
         for t in visible
     ]
-
-
 
 
 @router.get("/threads/{thread_id}/messages")
@@ -378,10 +345,8 @@ async def list_messages(
     current_user: User = Depends(require_roles(ALL_GATE)),
 ):
     me = await _viewer(db, current_user)
-    thread, token, admission = await _load_visible_thread(db, thread_id, me)
+    thread, token, admission, people = await _load_visible_thread(db, thread_id, me)
     now = utc_now_naive()
-
-
 
     rows = (
         await db.execute(
@@ -391,15 +356,10 @@ async def list_messages(
         )
     ).scalars().all()
 
-
-
-    patient_names, user_names = await _names_for(db, [thread])
     return {
-        "thread": _thread_out(thread, token, admission, me.id, patient_names, user_names),
+        "thread": _thread_out(thread, token, admission, me.id, people),
         "messages": [_message_out(m, me.id) for m in rows],
     }
-
-
 
 
 @router.post("/threads/{thread_id}/read")
@@ -409,9 +369,7 @@ async def mark_read(
     current_user: User = Depends(require_roles(ALL_GATE)),
 ):
     me = await _viewer(db, current_user)
-    thread, _, _ = await _load_visible_thread(db, thread_id, me)
-
-
+    thread, _, _, _ = await _load_visible_thread(db, thread_id, me)
 
     # Only messages not yet viewed. A message keeps its first view time, so polling never restarts the 24 hours.
     rows = (
@@ -425,8 +383,6 @@ async def mark_read(
         )
     ).scalars().all()
 
-
-
     my_side = _side(me.role)
     now = utc_now_naive()
     cleared = 0
@@ -435,13 +391,9 @@ async def mark_read(
             msg.viewed_at = now
             cleared += 1
 
-
-
     if cleared:
         await db.commit()
     return {"cleared": cleared}
-
-
 
 
 @router.post("/threads/{thread_id}/messages", status_code=201)
@@ -452,21 +404,15 @@ async def send_message(
     current_user: User = Depends(require_roles(ALL_GATE)),
 ):
     me = await _viewer(db, current_user)
-    thread, token, admission = await _load_visible_thread(db, thread_id, me)
-
-
+    thread, token, admission, _ = await _load_visible_thread(db, thread_id, me)
 
     if thread.thread_type != "STAFF" and thread_is_closed(thread, token, admission):
         raise HTTPException(status_code=409, detail="This conversation is closed. Messages are read-only.")
-
-
 
     now = utc_now_naive()
     if thread.thread_type == "STAFF":
         thread.closed_at = None  # new activity reopens a direct staff channel
     thread.last_activity_at = now
-
-
 
     msg = CareMessage(
         thread_id=thread.id,
@@ -483,8 +429,6 @@ async def send_message(
     return _message_out(msg, me.id)
 
 
-
-
 @router.post("/messages/{message_id}/save")
 async def save_message(
     message_id: int,
@@ -497,13 +441,9 @@ async def save_message(
     if msg is None or message_is_hidden(msg, now):
         raise HTTPException(status_code=404, detail="Message not found.")
 
-
-
-    thread, token, admission = await _load_visible_thread(db, msg.thread_id, me)
+    thread, token, admission, _ = await _load_visible_thread(db, msg.thread_id, me)
     if thread_is_closed(thread, token, admission):
         raise HTTPException(status_code=409, detail="This conversation is closed. Messages are read-only.")
-
-
 
     if not msg.is_saved:  # save is one-way and repeat saves are harmless
         msg.is_saved = True
@@ -514,6 +454,37 @@ async def save_message(
     return _message_out(msg, me.id)
 
 
+@router.delete("/threads/{thread_id}")
+async def delete_thread(
+    thread_id: int,
+    db: AsyncSession = Depends(get_db),
+    current_user: User = Depends(require_roles(DELETE_GATE)),
+):
+    """
+    Permanently delete a CLOSED OPD or ward conversation and all its messages.
+    Open conversations and direct staff channels cannot be deleted.
+    The action is written to audit_logs.
+    """
+    me = await _viewer(db, current_user)
+    thread, token, admission, _ = await _load_visible_thread(db, thread_id, me)
+
+    if thread.thread_type == "STAFF" or not thread_is_closed(thread, token, admission):
+        raise HTTPException(status_code=409, detail="Only closed patient conversations can be deleted.")
+
+    # Capture values before the delete, so the audit row can describe what was removed.
+    deleted_id = thread.id
+    deleted_type = thread.thread_type
+    deleted_mrn = thread.patient_mrn or "-"
+
+    await db.execute(delete(CareMessage).where(CareMessage.thread_id == deleted_id))
+    await db.delete(thread)
+    db.add(AuditLog(
+        actor_id=str(me.id),
+        role=me.role,
+        action=f"DELETE_CARE_THREAD thread={deleted_id} type={deleted_type} mrn={deleted_mrn}"[:255],
+    ))
+    await db.commit()
+    return {"deleted": True, "thread_id": deleted_id}
 
 
 @router.get("/staff-recipients")
@@ -526,16 +497,17 @@ async def staff_recipients(
         await db.execute(select(User).where(User.is_active.is_(True), User.id != me.id))
     ).scalars().all()
 
-
-
     recipients = []
     for u in rows:
         other_role = _norm(u.role)
         if _direct_allowed(me.role, other_role):
-            recipients.append({"user_id": u.id, "full_name": u.full_name, "role": other_role})
+            recipients.append({
+                "user_id": u.id,
+                "full_name": u.full_name,
+                "role": other_role,
+                "staff_or_mrn_id": u.staff_or_mrn_id,
+            })
     return recipients
-
-
 
 
 @router.post("/staff-threads", status_code=201)
@@ -548,26 +520,18 @@ async def open_staff_thread(
     if payload.recipient_user_id == me.id:
         raise HTTPException(status_code=400, detail="You cannot start a conversation with yourself.")
 
-
-
     other = await db.get(User, payload.recipient_user_id)
     if other is None or not other.is_active:
         raise HTTPException(status_code=404, detail="Recipient not found.")
-
-
 
     other_id = other.id
     other_role = _norm(other.role)
     if not _direct_allowed(me.role, other_role):
         raise HTTPException(status_code=403, detail="Your role cannot message this staff member directly.")
 
-
-
     a, b = sorted([me.id, other_id])
     lookup = select(CareThread).where(CareThread.staff_a_user_id == a, CareThread.staff_b_user_id == b)
     thread = (await db.execute(lookup)).scalar_one_or_none()
-
-
 
     if thread is None:
         thread = CareThread(
@@ -584,7 +548,5 @@ async def open_staff_thread(
             await db.rollback()
             thread = (await db.execute(lookup)).scalar_one()
 
-
-
-    patient_names, user_names = await _names_for(db, [thread])
-    return _thread_out(thread, None, None, me.id, patient_names, user_names)
+    people = await _people_for(db, [thread])
+    return _thread_out(thread, None, None, me.id, people)
